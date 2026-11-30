@@ -2074,6 +2074,57 @@ TIPS:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn identity(email: &str, is_default: bool) -> SendAsIdentity {
+        SendAsIdentity {
+            mailbox: Mailbox::parse(email),
+            is_default,
+        }
+    }
+
+    #[test]
+    fn test_pick_reply_identity() {
+        let ids = [
+            identity("me@example.com", true),
+            identity("x@example.com", false),
+        ];
+        let picked = |from: &str, to: &[&str], cc: &[&str]| {
+            let original = OriginalMessage {
+                from: Mailbox::parse(from),
+                to: to.iter().map(|e| Mailbox::parse(e)).collect(),
+                cc: if cc.is_empty() {
+                    None
+                } else {
+                    Some(cc.iter().map(|e| Mailbox::parse(e)).collect())
+                },
+                ..Default::default()
+            };
+            pick_reply_identity(&original, &ids).map(|v| v[0].email.clone())
+        };
+        // Sent from the alias, addressed to the alias (To or CC): reply from it.
+        assert_eq!(
+            picked("x@example.com", &["b@example.com"], &[]).as_deref(),
+            Some("x@example.com")
+        );
+        assert_eq!(
+            picked("a@example.com", &["X@example.com"], &[]).as_deref(),
+            Some("x@example.com")
+        );
+        assert_eq!(
+            picked("a@example.com", &["b@example.com"], &["x@example.com"]).as_deref(),
+            Some("x@example.com")
+        );
+        // Default identity or unrelated: let resolve_sender pick the default.
+        assert_eq!(picked("a@example.com", &["me@example.com"], &[]), None);
+        assert_eq!(picked("a@example.com", &["b@example.com"], &[]), None);
+        // A single identity is never picked explicitly.
+        let one = [identity("me@example.com", true)];
+        let original = OriginalMessage {
+            from: Mailbox::parse("me@example.com"),
+            ..Default::default()
+        };
+        assert!(pick_reply_identity(&original, &one).is_none());
+    }
     use std::collections::HashMap;
 
     /// Test-only wrapper: extract the plain text body from a payload using the single-pass walker.
@@ -4267,17 +4318,29 @@ pub(crate) async fn mcp_compose_reply(
     let client = crate::client::build_client()?;
     let original = fetch_message_metadata(&client, &token, message_id).await?;
 
-    // 2. Determine reply recipients (same semantics as `+reply-all`).
-    let from_mailboxes = resolve_sender(&client, &token, None).await?;
+    // 2. The user's addresses: every send-as identity (best effort) and, for
+    // reply-all, the primary address (required, as in `+reply-all`).
+    let identities = fetch_send_as_identities(&client, &token)
+        .await
+        .unwrap_or_default();
+    let own_addresses: Vec<String> = identities.iter().map(|i| i.mailbox.email.clone()).collect();
     let self_email = if reply_all {
         Some(reply::fetch_user_email(&client, &token).await?)
     } else {
-        None
+        reply::fetch_user_email(&client, &token).await.ok()
     };
+
+    // 3. Sender: reply from the identity the original involves (the alias it
+    // was sent from, or the alias it was addressed to), as Gmail web does;
+    // otherwise the default identity.
+    let picked = pick_reply_identity(&original, &identities);
+    let from_mailboxes = resolve_sender(&client, &token, picked.as_deref()).await?;
     let from_alias = from_mailboxes
         .as_ref()
         .and_then(|addrs| addrs.first())
         .map(|m| m.email.as_str());
+
+    // 4. Recipients (same semantics as `+reply-all`, see `reply_recipients`).
     let (to_mailboxes, cc_mailboxes, bcc_mailboxes) = reply::reply_recipients(
         &original,
         reply_all,
@@ -4285,6 +4348,7 @@ pub(crate) async fn mcp_compose_reply(
         bcc,
         self_email.as_deref(),
         from_alias,
+        &own_addresses,
     )?;
 
     if to_mailboxes.is_empty() {
@@ -4293,25 +4357,25 @@ pub(crate) async fn mcp_compose_reply(
         ));
     }
 
-    // 3. Subject
+    // 5. Subject
     let subject = if original.subject.to_lowercase().starts_with("re:") {
         original.subject.clone()
     } else {
         format!("Re: {}", original.subject)
     };
 
-    // 4. Threading headers
+    // 6. Threading headers
     let refs = build_references_chain(&original);
     let threading = ThreadingHeaders {
         in_reply_to: &original.message_id,
         references: &refs,
     };
 
-    // 5. The sender was resolved in step 2 (RFC 2047-encoded From header with
+    // 7. The sender was resolved in step 3 (RFC 2047-encoded From header with
     // display name). Without it, the From header is absent and Gmail injects raw
     // UTF-8 bytes, which non-SMTPUTF8 clients display as mojibake (issue #30).
 
-    // 6. Build RFC 2822 message
+    // 8. Build RFC 2822 message
     let mb = mail_builder::MessageBuilder::new()
         .to(to_mb_address_list(&to_mailboxes))
         .subject(&subject);
@@ -4325,6 +4389,29 @@ pub(crate) async fn mcp_compose_reply(
     let raw_message = finalize_message(mb, body_text, false, &[])?;
 
     Ok((raw_message, original.thread_id.clone()))
+}
+
+/// The send-as identity a reply to `original` should come from: the one the
+/// original was sent from (a reply to the user's own message), else the first
+/// one it was addressed to (To, then CC). `None` means the default identity.
+/// Only consulted when the user has more than one identity.
+fn pick_reply_identity(
+    original: &OriginalMessage,
+    identities: &[SendAsIdentity],
+) -> Option<Vec<Mailbox>> {
+    if identities.len() < 2 {
+        return None;
+    }
+    let find = |m: &Mailbox| {
+        identities
+            .iter()
+            .find(|i| i.mailbox.email.eq_ignore_ascii_case(&m.email))
+    };
+    find(&original.from)
+        .or_else(|| original.to.iter().find_map(find))
+        .or_else(|| original.cc.iter().flatten().find_map(find))
+        .filter(|i| !i.is_default)
+        .map(|i| vec![i.mailbox.clone()])
 }
 
 /// Wrapper around the internal `build_send_metadata` for MCP use.

@@ -291,13 +291,19 @@ fn build_reply_all_recipients(
 pub(super) type FinalRecipients = (Vec<Mailbox>, Vec<Mailbox>, Vec<Mailbox>);
 
 /// Final To/CC/BCC of a reply for the MCP `gmail_reply` tool, built from the
-/// same functions as `+reply`/`+reply-all` so both follow the same reply-all
-/// semantics: To is the
-/// Reply-To (or From) of the original, the original To and CC stay on CC, the
-/// user (primary address and From alias) is excluded, a reply to one's own
-/// message goes back to its original recipients, and duplicates are dropped
-/// across fields (To > CC > BCC). For reply-all, if no To recipient remains,
-/// the original CC recipients are moved to To (never the caller's extra CC).
+/// same functions as `+reply`/`+reply-all`.
+///
+/// - To is the Reply-To (or From) of the original; for reply-all the original
+///   To and CC stay on CC.
+/// - The user is excluded: the primary address (`self_email`), the From
+///   identity of the reply (`from_alias`) and every other send-as address
+///   (`own_addresses`).
+/// - A reply to the user's own message (sent from any of those addresses) goes
+///   back to its original recipients, for a single reply too (as Gmail web
+///   does); a message sent only to oneself is answered to oneself.
+/// - For reply-all, if no To recipient remains, the original CC recipients are
+///   moved to To (never the caller's extra CC).
+/// - Duplicates are dropped across fields (To > CC > BCC).
 pub(super) fn reply_recipients(
     original: &OriginalMessage,
     reply_all: bool,
@@ -305,11 +311,22 @@ pub(super) fn reply_recipients(
     bcc: Option<&[Mailbox]>,
     self_email: Option<&str>,
     from_alias: Option<&str>,
+    own_addresses: &[String],
 ) -> Result<FinalRecipients, GwsError> {
+    let own: Vec<Mailbox> = own_addresses.iter().map(|e| Mailbox::parse(e)).collect();
+    let excluded = collect_excluded_emails(Some(&own), self_email, from_alias);
+    let is_self_reply = excluded.contains(&original.from.email_lowercase());
     let (to, cc) = if reply_all {
         // Recipients taken from the original message only; the caller's extra
-        // CC is added afterwards so it is never promoted to To.
-        let base = build_reply_all_recipients(original, None, None, self_email, from_alias)?;
+        // CC is added afterwards so it is never promoted to To. The original
+        // sender is passed as the alias when it is one of the user's addresses,
+        // so a message sent from a non-default alias counts as a self-reply.
+        let alias = if is_self_reply {
+            Some(original.from.email.as_str())
+        } else {
+            from_alias
+        };
+        let base = build_reply_all_recipients(original, None, Some(&own), self_email, alias)?;
         let original_cc = base.cc.unwrap_or_default();
         // When nobody is left on To (the Reply-To was the user, or a message
         // the user sent only to themselves), the original CC recipients become
@@ -319,7 +336,6 @@ pub(super) fn reply_recipients(
         } else {
             (base.to, original_cc)
         };
-        let excluded = collect_excluded_emails(None, self_email, from_alias);
         if let Some(extra) = extra_cc {
             cc.extend(
                 extra
@@ -330,10 +346,22 @@ pub(super) fn reply_recipients(
         }
         (to, cc)
     } else {
-        (
-            extract_reply_to_address(original),
-            extra_cc.map(|c| c.to_vec()).unwrap_or_default(),
-        )
+        let to = if is_self_reply {
+            let others: Vec<Mailbox> = original
+                .to
+                .iter()
+                .filter(|m| !excluded.contains(&m.email_lowercase()))
+                .cloned()
+                .collect();
+            if others.is_empty() {
+                original.to.clone()
+            } else {
+                others
+            }
+        } else {
+            extract_reply_to_address(original)
+        };
+        (to, extra_cc.map(|c| c.to_vec()).unwrap_or_default())
     };
     Ok(dedup_recipients(&to, Some(&cc), bcc))
 }
@@ -625,8 +653,16 @@ mod tests {
             ]),
             ..Default::default()
         };
-        let (to, cc, bcc) =
-            reply_recipients(&original, true, None, None, Some("me@example.com"), None).unwrap();
+        let (to, cc, bcc) = reply_recipients(
+            &original,
+            true,
+            None,
+            None,
+            Some("me@example.com"),
+            None,
+            &[],
+        )
+        .unwrap();
         assert_eq!(emails(&to), vec!["a@example.com"]);
         assert_eq!(emails(&cc), vec!["b@example.com", "c@example.com"]);
         assert!(bcc.is_empty());
@@ -650,6 +686,7 @@ mod tests {
             None,
             Some("me@example.com"),
             Some("alias@example.com"),
+            &[],
         )
         .unwrap();
         assert_eq!(emails(&to), vec!["list@example.com"]);
@@ -664,8 +701,16 @@ mod tests {
             cc: Some(vec![Mailbox::parse("c@example.com")]),
             ..Default::default()
         };
-        let (to, cc, _) =
-            reply_recipients(&original, true, None, None, Some("me@example.com"), None).unwrap();
+        let (to, cc, _) = reply_recipients(
+            &original,
+            true,
+            None,
+            None,
+            Some("me@example.com"),
+            None,
+            &[],
+        )
+        .unwrap();
         assert_eq!(emails(&to), vec!["b@example.com"]);
         assert_eq!(emails(&cc), vec!["c@example.com"]);
     }
@@ -693,6 +738,7 @@ mod tests {
             Some(&bcc),
             Some("me@example.com"),
             None,
+            &[],
         )
         .unwrap();
         assert_eq!(emails(&to), vec!["a@example.com"]);
@@ -709,8 +755,16 @@ mod tests {
             cc: Some(vec![Mailbox::parse("b@example.com")]),
             ..Default::default()
         };
-        let (to, cc, _) =
-            reply_recipients(&original, true, None, None, Some("me@example.com"), None).unwrap();
+        let (to, cc, _) = reply_recipients(
+            &original,
+            true,
+            None,
+            None,
+            Some("me@example.com"),
+            None,
+            &[],
+        )
+        .unwrap();
         assert_eq!(emails(&to), vec!["b@example.com"]);
         assert!(cc.is_empty());
 
@@ -722,8 +776,16 @@ mod tests {
             cc: Some(vec![Mailbox::parse("c@example.com")]),
             ..Default::default()
         };
-        let (to, cc, _) =
-            reply_recipients(&original, true, None, None, Some("me@example.com"), None).unwrap();
+        let (to, cc, _) = reply_recipients(
+            &original,
+            true,
+            None,
+            None,
+            Some("me@example.com"),
+            None,
+            &[],
+        )
+        .unwrap();
         assert_eq!(emails(&to), vec!["c@example.com"]);
         assert!(cc.is_empty());
     }
@@ -748,6 +810,7 @@ mod tests {
             Some(&bcc),
             Some("me@example.com"),
             None,
+            &[],
         )
         .unwrap();
         assert_eq!(emails(&to), vec!["b@example.com"]);
@@ -772,6 +835,7 @@ mod tests {
             Some(&bcc),
             Some("me@example.com"),
             None,
+            &[],
         )
         .unwrap();
         assert!(to.is_empty());
@@ -797,6 +861,7 @@ mod tests {
             None,
             Some("me@example.com"),
             None,
+            &[],
         )
         .unwrap();
         assert_eq!(emails(&cc), vec!["d@example.com"]);
@@ -819,8 +884,16 @@ mod tests {
             Mailbox::parse("d@example.com"),
             Mailbox::parse("e@example.com"),
         ];
-        let (to, cc, bcc) =
-            reply_recipients(&original, false, Some(&extra_cc), Some(&bcc), None, None).unwrap();
+        let (to, cc, bcc) = reply_recipients(
+            &original,
+            false,
+            Some(&extra_cc),
+            Some(&bcc),
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
         assert_eq!(emails(&to), vec!["rt@example.com"]);
         assert_eq!(emails(&cc), vec!["d@example.com"]);
         assert_eq!(emails(&bcc), vec!["e@example.com"]);
@@ -844,10 +917,120 @@ mod tests {
             None,
             Some("me@example.com"),
             Some("alias@example.com"),
+            &[],
         )
         .unwrap();
         assert_eq!(emails(&to), vec!["b@example.com"]);
         assert_eq!(emails(&cc), vec!["c@example.com"]);
+    }
+
+    #[test]
+    fn test_reply_recipients_single_reply_to_own_message_goes_to_original_to() {
+        let original = OriginalMessage {
+            from: Mailbox::parse("me@example.com"),
+            to: vec![Mailbox::parse("b@example.com")],
+            cc: Some(vec![Mailbox::parse("c@example.com")]),
+            ..Default::default()
+        };
+        let (to, cc, _) = reply_recipients(
+            &original,
+            false,
+            None,
+            None,
+            Some("me@example.com"),
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(emails(&to), vec!["b@example.com"]);
+        assert!(cc.is_empty());
+    }
+
+    #[test]
+    fn test_reply_recipients_single_reply_to_note_to_self_stays_with_self() {
+        let original = OriginalMessage {
+            from: Mailbox::parse("me@example.com"),
+            to: vec![Mailbox::parse("me@example.com")],
+            ..Default::default()
+        };
+        let (to, _, _) = reply_recipients(
+            &original,
+            false,
+            None,
+            None,
+            Some("me@example.com"),
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(emails(&to), vec!["me@example.com"]);
+    }
+
+    #[test]
+    fn test_reply_recipients_non_default_alias_is_self() {
+        // Sent from a non-default send-as alias X to B; the reply comes from
+        // the default identity, so X is only known through own_addresses.
+        let original = OriginalMessage {
+            from: Mailbox::parse("x@example.com"),
+            to: vec![Mailbox::parse("b@example.com")],
+            cc: Some(vec![Mailbox::parse("c@example.com")]),
+            ..Default::default()
+        };
+        let own = ["me@example.com".to_string(), "x@example.com".to_string()];
+        let (to, cc, _) = reply_recipients(
+            &original,
+            true,
+            None,
+            None,
+            Some("me@example.com"),
+            Some("me@example.com"),
+            &own,
+        )
+        .unwrap();
+        assert_eq!(emails(&to), vec!["b@example.com"]);
+        assert_eq!(emails(&cc), vec!["c@example.com"]);
+
+        let (to, _, _) = reply_recipients(
+            &original,
+            false,
+            None,
+            None,
+            Some("me@example.com"),
+            Some("me@example.com"),
+            &own,
+        )
+        .unwrap();
+        assert_eq!(emails(&to), vec!["b@example.com"]);
+    }
+
+    #[test]
+    fn test_reply_recipients_excludes_every_own_address() {
+        let original = OriginalMessage {
+            from: Mailbox::parse("a@example.com"),
+            to: vec![
+                Mailbox::parse("x@example.com"),
+                Mailbox::parse("b@example.com"),
+            ],
+            cc: Some(vec![Mailbox::parse("y@example.com")]),
+            ..Default::default()
+        };
+        let own = ["x@example.com".to_string(), "y@example.com".to_string()];
+        let extra_cc = [
+            Mailbox::parse("Y@example.com"),
+            Mailbox::parse("d@example.com"),
+        ];
+        let (to, cc, _) = reply_recipients(
+            &original,
+            true,
+            Some(&extra_cc),
+            None,
+            Some("me@example.com"),
+            None,
+            &own,
+        )
+        .unwrap();
+        assert_eq!(emails(&to), vec!["a@example.com"]);
+        assert_eq!(emails(&cc), vec!["b@example.com", "d@example.com"]);
     }
 
     #[test]
@@ -860,7 +1043,7 @@ mod tests {
         };
         let extra_cc = [Mailbox::parse("d@example.com")];
         let (to, cc, _) =
-            reply_recipients(&original, false, Some(&extra_cc), None, None, None).unwrap();
+            reply_recipients(&original, false, Some(&extra_cc), None, None, None, &[]).unwrap();
         assert_eq!(emails(&to), vec!["a@example.com"]);
         assert_eq!(emails(&cc), vec!["d@example.com"]);
     }
