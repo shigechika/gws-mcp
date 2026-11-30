@@ -2935,7 +2935,8 @@ mod tests {
     fn test_from_header_with_non_ascii_display_name_is_rfc2047_encoded() {
         // Regression test for issue #30: gmail_reply MCP tool omitted the From header,
         // letting Gmail inject raw UTF-8 bytes that SMTPUTF8-unaware clients show as mojibake.
-        // After the fix, mcp_compose_reply calls resolve_sender and passes the result to
+        // After the fix, mcp_compose_reply resolves the sender (resolve_sender_from_identities)
+        // and passes the result to
         // apply_optional_headers — verify that path produces RFC 2047-encoded output.
         let sender = [Mailbox::parse("山田 太郎 <yamada@example.com>")];
         let recipient = [Mailbox::parse("bob@example.com")];
@@ -4284,8 +4285,9 @@ pub(crate) async fn mcp_compose_reply(
     };
 
     // 3. Sender: reply from the identity the original involves (the alias it
-    // was sent from, or the alias it was addressed to), as Gmail web does;
-    // otherwise the default identity.
+    // was sent from, or the alias it was addressed to), like Gmail web with
+    // "Reply from the same address the message was sent to"; the user's Gmail
+    // setting is not read. Otherwise the default identity.
     // The identities are already fetched, so the From is resolved from them
     // (resolve_sender would fetch the list again). A missing display name is
     // filled from the People API when the profile scope is granted, as
@@ -4344,11 +4346,9 @@ pub(crate) async fn mcp_compose_reply(
         references: &refs,
     };
 
-    // 7. The sender was resolved in step 3 (RFC 2047-encoded From header with
-    // display name). Without it, the From header is absent and Gmail injects raw
+    // 7. Build RFC 2822 message. The From resolved in step 3 is set as an
+    // RFC 2047-encoded header with display name; without it Gmail injects raw
     // UTF-8 bytes, which non-SMTPUTF8 clients display as mojibake (issue #30).
-
-    // 8. Build RFC 2822 message
     let mb = mail_builder::MessageBuilder::new()
         .to(to_mb_address_list(&to_mailboxes))
         .subject(&subject);
