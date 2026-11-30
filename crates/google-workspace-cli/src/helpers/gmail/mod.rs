@@ -4267,11 +4267,10 @@ pub(crate) async fn mcp_compose_reply(
     let client = crate::client::build_client()?;
     let original = fetch_message_metadata(&client, &token, message_id).await?;
 
-    // 2. The user's addresses: every send-as identity (best effort) and, for
-    // reply-all, the primary address (required, as in `+reply-all`).
-    let identities = mcp_fetch_usable_identities(&client, &token)
-        .await
-        .unwrap_or_default();
+    // 2. The user's addresses: every send-as identity (required: without them
+    // a message sent from an alias is not recognised as the user's own) and,
+    // for reply-all, the primary address (required, as in `+reply-all`).
+    let identities = mcp_fetch_usable_identities(&client, &token).await?;
     let own_addresses: Vec<String> = identities.iter().map(|i| i.mailbox.email.clone()).collect();
     let self_email = if reply_all {
         Some(reply::mcp_fetch_user_email(&client, &token).await?)

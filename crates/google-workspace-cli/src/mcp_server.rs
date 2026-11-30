@@ -504,7 +504,7 @@ fn append_helper_tools(services: &[String], tools: &mut Vec<Value>) {
         }));
         tools.push(json!({
             "name": "gmail_reply",
-            "description": "Reply to an email within its existing thread. Automatically sets threading headers (In-Reply-To, References) and Re: subject prefix. Replies come from the send-as address the original was sent from or addressed to (else the default), and a reply to your own message goes to its original recipients. Use gmail_users_messages_list or gmail_users_messages_get to find the message_id.",
+            "description": "Reply to an email within its existing thread. Automatically sets threading headers (In-Reply-To, References) and Re: subject prefix. Replies come from the send-as address the original was sent from or addressed to (else the default), and a reply to your own message goes to its original recipients. Fails rather than guess when your send-as addresses cannot be read. Use gmail_users_messages_list or gmail_users_messages_get to find the message_id.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

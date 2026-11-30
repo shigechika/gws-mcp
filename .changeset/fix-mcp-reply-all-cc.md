@@ -33,5 +33,6 @@ address, the original sender (unless it is the user) is answered together with
 the original CC. A single reply to the user's own message falls back from the
 original To to its CC, then to the user (CC-only or Bcc-only messages). Send-as
 aliases whose verification is still pending are not used as From, and the
-sendAs list is read once per reply. The fork-only code stays in the MCP bridge
+sendAs list is read once per reply; the reply fails if it cannot be read,
+rather than mis-addressing a message sent from an alias. The fork-only code stays in the MCP bridge
 blocks at the end of the files.

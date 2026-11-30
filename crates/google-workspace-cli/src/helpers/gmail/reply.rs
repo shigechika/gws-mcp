@@ -1670,7 +1670,11 @@ pub(super) fn reply_recipients(
             }
             to.extend(original_cc);
             if to.is_empty() && is_self_reply {
-                to = original.to.clone();
+                to = if original.to.is_empty() {
+                    vec![original.from.clone()]
+                } else {
+                    original.to.clone()
+                };
             }
             (to, Vec::new())
         };
@@ -2245,6 +2249,19 @@ mod fork_tests {
         let (to, _, _) = reply_recipients(
             &original,
             false,
+            None,
+            None,
+            Some("me@example.com"),
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(emails(&to), vec!["me@example.com"]);
+
+        // The same Bcc-only message with reply-all.
+        let (to, _, _) = reply_recipients(
+            &original,
+            true,
             None,
             None,
             Some("me@example.com"),
