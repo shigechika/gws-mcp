@@ -11,6 +11,7 @@ message; and `html: true` was the only way to get the HTML. The body is now the
 text/plain part, or the HTML part converted to text when text/plain is missing
 or much shorter: block elements become line breaks, list items bullets, link
 targets are kept as `text <url>`, named and numeric entities are decoded, and
-`<head>`/`<style>`/`<script>` are dropped. A new `body_source` field says where
+`<head>`/`<style>`/`<script>` and hidden elements (`display:none`, `hidden`)
+are dropped; `<pre>` keeps its whitespace and table cells are separated. A new `body_source` field says where
 the body came from (`text/plain`, `text/html` or `snippet`). Related to
 upstream googleworkspace/cli#889.

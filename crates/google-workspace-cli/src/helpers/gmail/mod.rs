@@ -4637,14 +4637,15 @@ fn html_to_text_inner(html: &str, keep_links: bool) -> String {
     let mut skip_depth = 0usize;
     let mut href_stack: Vec<(Option<String>, usize)> = Vec::new();
     let mut rest = html;
+    let mut pre_depth = 0usize;
     while let Some(lt) = rest.find('<') {
         if skip_depth == 0 {
-            out.push_str(&decode_html_entities(&rest[..lt]));
+            push_text(&mut out, &rest[..lt], pre_depth > 0);
         }
         let after = &rest[lt + 1..];
-        let Some(gt) = after.find('>') else {
+        let Some(gt) = tag_end(after) else {
             if skip_depth == 0 {
-                out.push_str(&decode_html_entities(&rest[lt..]));
+                push_text(&mut out, &rest[lt..], pre_depth > 0);
             }
             rest = "";
             break;
@@ -4682,6 +4683,12 @@ fn html_to_text_inner(html: &str, keep_links: bool) -> String {
             }
             continue;
         }
+        if !closing && is_hidden_element(body) && !body.ends_with('/') && !name.is_empty() {
+            // Hidden preview text or padding (display:none, hidden): skip the
+            // element with its contents, counting nested elements of the same name.
+            rest = skip_element(rest, &name);
+            continue;
+        }
         if SKIP.contains(&name.as_str()) {
             if closing {
                 skip_depth = skip_depth.saturating_sub(1);
@@ -4692,6 +4699,13 @@ fn html_to_text_inner(html: &str, keep_links: bool) -> String {
         }
         if skip_depth > 0 {
             continue;
+        }
+        if name == "pre" {
+            if closing {
+                pre_depth = pre_depth.saturating_sub(1);
+            } else {
+                pre_depth += 1;
+            }
         }
         match name.as_str() {
             "br" => out.push('\n'),
@@ -4718,9 +4732,91 @@ fn html_to_text_inner(html: &str, keep_links: bool) -> String {
         }
     }
     if skip_depth == 0 {
-        out.push_str(&decode_html_entities(rest));
+        push_text(&mut out, rest, pre_depth > 0);
     }
     collapse_blank_lines(&out)
+}
+
+/// Marks a line from `<pre>`, which [`collapse_blank_lines`] keeps verbatim.
+const PRE_LINE: char = '\u{e000}';
+
+/// Append decoded text; inside `<pre>` every line is marked so its indentation
+/// and repeated spaces survive.
+fn push_text(out: &mut String, text: &str, in_pre: bool) {
+    let decoded = decode_html_entities(text);
+    if !in_pre {
+        out.push_str(&decoded);
+        return;
+    }
+    for (i, line) in decoded.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push(PRE_LINE);
+        out.push_str(line);
+    }
+}
+
+/// The index of the `>` that ends a tag, ignoring any inside quoted attribute
+/// values (`<a href="?q=a>b">`).
+fn tag_end(after_lt: &str) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    for (i, c) in after_lt.char_indices() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '>') => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether a start tag hides its element (`style="display:none"` or the
+/// `hidden` attribute), as mail does for preview text and padding.
+fn is_hidden_element(tag: &str) -> bool {
+    let style = html_attr(tag, "style")
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .replace([' ', '\t'], "");
+    style.contains("display:none")
+        || tag
+            .to_ascii_lowercase()
+            .split_whitespace()
+            .skip(1)
+            .any(|a| a == "hidden" || a.starts_with("hidden=") || a == "hidden/")
+}
+
+/// The rest of the document after the element `name` that has just been
+/// opened, counting nested elements of the same name.
+fn skip_element<'a>(rest: &'a str, name: &str) -> &'a str {
+    let lower = rest.to_ascii_lowercase();
+    let open = format!("<{name}");
+    let close = format!("</{name}");
+    let mut depth = 1usize;
+    let mut pos = 0usize;
+    while depth > 0 {
+        let next_open = lower[pos..].find(&open).map(|i| pos + i);
+        let next_close = lower[pos..].find(&close).map(|i| pos + i);
+        match (next_open, next_close) {
+            (Some(o), Some(c)) if o < c => {
+                // Only a real tag of that name (`<div` not `<divx`) counts.
+                let after = lower[o + open.len()..].chars().next();
+                if after.is_some_and(|ch| !ch.is_ascii_alphanumeric()) {
+                    depth += 1;
+                }
+                pos = o + open.len();
+            }
+            (_, Some(c)) => {
+                depth -= 1;
+                pos = c + close.len();
+            }
+            _ => return "",
+        }
+    }
+    let tail = &rest[pos..];
+    tag_end(tail).map_or("", |gt| &tail[gt + 1..])
 }
 
 /// The value of attribute `name` in the inside of a start tag (`a href="x"`).
@@ -4917,6 +5013,10 @@ fn named_entity(name: &str) -> Option<char> {
 fn collapse_blank_lines(text: &str) -> String {
     let mut out: Vec<String> = Vec::new();
     for line in text.lines() {
+        if let Some(pre) = line.strip_prefix(PRE_LINE) {
+            out.push(pre.trim_end().to_string());
+            continue;
+        }
         let line: String = line
             .chars()
             .filter(|c| !matches!(c, '\u{200b}' | '\u{2060}' | '\u{feff}'))
@@ -5137,6 +5237,29 @@ mod fork_tests {
             html_to_text(html),
             "Café — © €5 &unknown;\n\n\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\n\nName Price\nTea 3"
         );
+    }
+
+    #[test]
+    fn test_html_to_text_quoted_gt_hidden_and_pre() {
+        let html = "<a href=\"https://ex.com/?q=a>b\">search</a>\
+            <div style=\"display: none; max-height:0\">preview <div>padding</div> more</div>\
+            <span hidden>secret</span><p>Body</p>\
+            <pre>def f():\n    return  1</pre>";
+        assert_eq!(
+            html_to_text(html),
+            "search <https://ex.com/?q=a>b>\nBody\n\ndef f():\n    return  1"
+        );
+    }
+
+    #[test]
+    fn test_select_read_body_hidden_padding_does_not_beat_plain() {
+        let html = format!(
+            "<div style=\"display:none\">{}</div><p>Meeting at 3pm</p>",
+            "&nbsp;preview ".repeat(100)
+        );
+        let (body, source) = select_read_body(Some("Meeting at 3pm"), Some(&html), "s", false);
+        assert_eq!(source, "text/plain");
+        assert_eq!(body, "Meeting at 3pm");
     }
 
     #[test]
