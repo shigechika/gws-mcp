@@ -323,7 +323,7 @@ pub(super) fn reply_recipients(
         own.push(Mailbox::parse(alias));
     }
     let excluded = collect_excluded_emails(Some(&own), self_email, from_alias);
-    let own_only = |list: &[Mailbox]| -> Vec<Mailbox> {
+    let without_own = |list: &[Mailbox]| -> Vec<Mailbox> {
         list.iter()
             .filter(|m| !excluded.contains(&m.email_lowercase()))
             .cloned()
@@ -356,12 +356,12 @@ pub(super) fn reply_recipients(
             (Vec::new(), Vec::new())
         };
         if let Some(extra) = extra_cc {
-            cc.extend(own_only(extra));
+            cc.extend(without_own(extra));
         }
         (to, cc)
     } else {
         let to = if is_self_reply {
-            let others = own_only(&original.to);
+            let others = without_own(&original.to);
             if others.is_empty() {
                 original.to.clone()
             } else {
@@ -370,7 +370,7 @@ pub(super) fn reply_recipients(
         } else {
             extract_reply_to_address(original)
         };
-        (to, extra_cc.map(own_only).unwrap_or_default())
+        (to, extra_cc.map(without_own).unwrap_or_default())
     };
     Ok(dedup_recipients(&to, Some(&cc), bcc))
 }
