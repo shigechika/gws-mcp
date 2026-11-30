@@ -1,0 +1,10 @@
+# cargo-audit configuration (the Security Audit workflow). Keep in step with
+# the [advisories] ignore list in deny.toml.
+[advisories]
+ignore = [
+    # rmcp 2.x: both advisories are in the MCP client (OAuth client SSRF,
+    # Streamable HTTP client body buffering). Only the server features are
+    # enabled here; remove when moving to rmcp >= 3.9.
+    "RUSTSEC-2026-0457",
+    "RUSTSEC-2026-0462",
+]
