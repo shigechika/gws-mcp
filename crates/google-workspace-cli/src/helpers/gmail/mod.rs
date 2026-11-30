@@ -2434,7 +2434,7 @@ mod tests {
 
     #[test]
     fn test_build_read_result_text_with_headers() {
-        let result = build_read_result(&sample_original(), false, true);
+        let result = build_read_result(&sample_original(), Some("plain body"), false, true);
         assert_eq!(result["message_id"], "<msg@example.com>");
         assert_eq!(result["thread_id"], "thread-1");
         assert_eq!(result["subject"], "Re: test");
@@ -2455,7 +2455,7 @@ mod tests {
 
     #[test]
     fn test_build_read_result_html_body() {
-        let result = build_read_result(&sample_original(), true, false);
+        let result = build_read_result(&sample_original(), Some("plain body"), true, false);
         assert_eq!(result["body"], "<p>html body</p>");
     }
 
@@ -2463,13 +2463,13 @@ mod tests {
     fn test_build_read_result_html_falls_back_to_text_when_empty() {
         let mut original = sample_original();
         original.body_html = Some("   ".to_string()); // whitespace-only HTML
-        let result = build_read_result(&original, true, false);
+        let result = build_read_result(&original, Some("plain body"), true, false);
         assert_eq!(result["body"], "plain body");
     }
 
     #[test]
     fn test_build_read_result_omits_headers_when_disabled() {
-        let result = build_read_result(&sample_original(), false, false);
+        let result = build_read_result(&sample_original(), Some("plain body"), false, false);
         // Body and identifiers are always present; headers are omitted.
         assert_eq!(result["body"], "plain body");
         assert_eq!(result["message_id"], "<msg@example.com>");
@@ -2488,7 +2488,7 @@ mod tests {
             body_text: "b".to_string(),
             ..Default::default()
         };
-        let result = build_read_result(&original, false, true);
+        let result = build_read_result(&original, Some("b"), false, true);
         // No thread_id, cc, or date on this message → keys absent, not null.
         assert!(result.get("thread_id").is_none());
         assert!(result.get("cc").is_none());
@@ -4462,26 +4462,75 @@ pub(crate) async fn mcp_read_message(
         .await
         .map_err(|e| GwsError::Auth(format!("Gmail auth failed: {e}")))?;
     let client = crate::client::build_client()?;
-    let original = fetch_message_metadata(&client, &token, message_id).await?;
+    let msg = mcp_fetch_message_json(&client, &token, message_id).await?;
+    let original = parse_original_message(&msg)?;
+    // `original.body_text` falls back to the snippet when there is no
+    // text/plain part; read the part itself to tell the two apart.
+    let plain = msg
+        .get("payload")
+        .map(extract_payload_contents)
+        .and_then(|c| c.body_text);
 
-    Ok(build_read_result(&original, use_html, include_headers))
+    Ok(build_read_result(
+        &original,
+        plain.as_deref(),
+        use_html,
+        include_headers,
+    ))
+}
+
+/// The raw `users.messages.get?format=full` JSON of one message (the same
+/// request as `fetch_message_metadata`, which returns only the parsed form).
+async fn mcp_fetch_message_json(
+    client: &reqwest::Client,
+    token: &str,
+    message_id: &str,
+) -> Result<Value, GwsError> {
+    let url = format!(
+        "https://gmail.googleapis.com/gmail/v1/users/me/messages/{}",
+        crate::validate::encode_path_segment(message_id)
+    );
+    let resp = crate::client::send_with_retry(|| {
+        client
+            .get(&url)
+            .bearer_auth(token)
+            .query(&[("format", "full")])
+    })
+    .await
+    .map_err(|e| GwsError::Other(anyhow::anyhow!("Failed to fetch message: {e}")))?;
+    if !resp.status().is_success() {
+        let status = resp.status().as_u16();
+        let body = resp
+            .text()
+            .await
+            .unwrap_or_else(|_| "(error body unreadable)".to_string());
+        return Err(build_api_error(
+            status,
+            &body,
+            &format!("Failed to fetch message {message_id}"),
+        ));
+    }
+    resp.json()
+        .await
+        .map_err(|e| GwsError::Other(anyhow::anyhow!("Failed to parse message: {e}")))
 }
 
 /// Shape a fetched [`OriginalMessage`] into the compact JSON returned by the
-/// `gmail_read` MCP tool. Selects the plain-text body (falling back to the
-/// snippet) or the HTML body (falling back to plain text when HTML is empty),
-/// and includes the parsed headers only when `include_headers` is set. Kept
-/// pure (no I/O) so the body/header shaping is unit-testable.
-fn build_read_result(original: &OriginalMessage, use_html: bool, include_headers: bool) -> Value {
-    let body = if use_html {
-        original
-            .body_html
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&original.body_text)
-    } else {
-        original.body_text.as_str()
-    };
+/// `gmail_read` MCP tool, with the body chosen by [`select_read_body`] and its
+/// origin in `body_source`. Headers are included only when `include_headers`
+/// is set. Kept pure (no I/O) so the shaping is unit-testable.
+fn build_read_result(
+    original: &OriginalMessage,
+    plain: Option<&str>,
+    use_html: bool,
+    include_headers: bool,
+) -> Value {
+    let (body, source) = select_read_body(
+        plain,
+        original.body_html.as_deref(),
+        &original.body_text,
+        use_html,
+    );
 
     let mut result = serde_json::Map::new();
     result.insert("message_id".to_string(), json!(original.message_id));
@@ -4510,7 +4559,235 @@ fn build_read_result(original: &OriginalMessage, use_html: bool, include_headers
         }
     }
     result.insert("body".to_string(), json!(body));
+    result.insert("body_source".to_string(), json!(source));
     Value::Object(result)
+}
+
+/// The body `gmail_read` returns and where it came from (`text/plain`,
+/// `text/html` or `snippet`).
+///
+/// Plain text is preferred, but not when it is empty or a stub much shorter
+/// than the HTML alternative (some senders put a one-line placeholder in
+/// text/plain and the real message, with its links, in text/html): then the
+/// HTML is converted to text with [`html_to_text`]. With `use_html` the raw
+/// HTML is returned when present. The snippet (about 200 characters, cut) is
+/// only the last resort, and `body_source` says so.
+fn select_read_body(
+    plain: Option<&str>,
+    html: Option<&str>,
+    snippet: &str,
+    use_html: bool,
+) -> (String, &'static str) {
+    let html = html.filter(|h| !h.trim().is_empty());
+    let plain = plain.filter(|p| !p.trim().is_empty());
+    if use_html {
+        if let Some(h) = html {
+            return (h.to_string(), "text/html");
+        }
+    }
+    let html_text = html.map(html_to_text).filter(|t| !t.trim().is_empty());
+    match (plain, html_text) {
+        (Some(p), Some(h)) if p.trim().chars().count() * 3 < h.trim().chars().count() => {
+            (h, "text/html")
+        }
+        (Some(p), _) => (p.to_string(), "text/plain"),
+        (None, Some(h)) => (h, "text/html"),
+        (None, None) => (snippet.to_string(), "snippet"),
+    }
+}
+
+/// Readable text from an HTML body: block elements and `<br>` become line
+/// breaks, `<li>` a bullet, the contents of `<head>`, `<style>`, `<script>`
+/// and `<title>` are dropped, link targets are kept as `text <url>` (or the
+/// bare URL when the text is the URL), entities (named and numeric) are
+/// decoded, and runs of blank lines are collapsed.
+fn html_to_text(html: &str) -> String {
+    const BLOCK: &[&str] = &[
+        "p",
+        "div",
+        "tr",
+        "table",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "blockquote",
+        "ul",
+        "ol",
+        "section",
+        "article",
+        "header",
+        "footer",
+        "pre",
+        "hr",
+    ];
+    const SKIP: &[&str] = &["head", "style", "script", "title"];
+    let mut out = String::with_capacity(html.len());
+    let mut skip_depth = 0usize;
+    let mut href_stack: Vec<(Option<String>, usize)> = Vec::new();
+    let mut rest = html;
+    while let Some(lt) = rest.find('<') {
+        if skip_depth == 0 {
+            out.push_str(&decode_html_entities(&rest[..lt]));
+        }
+        let after = &rest[lt + 1..];
+        let Some(gt) = after.find('>') else {
+            if skip_depth == 0 {
+                out.push_str(&decode_html_entities(&rest[lt..]));
+            }
+            rest = "";
+            break;
+        };
+        let raw = &after[..gt];
+        rest = &after[gt + 1..];
+        if raw.starts_with("!--") {
+            // A comment may contain '>'; skip to its real end.
+            if let Some(end) = rest.find("-->") {
+                if !raw.ends_with("--") {
+                    rest = &rest[end + 3..];
+                }
+            }
+            continue;
+        }
+        let closing = raw.starts_with('/');
+        let body = raw.trim_start_matches('/').trim();
+        let name: String = body
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if SKIP.contains(&name.as_str()) {
+            if closing {
+                skip_depth = skip_depth.saturating_sub(1);
+            } else if !body.ends_with('/') {
+                skip_depth += 1;
+            }
+            continue;
+        }
+        if skip_depth > 0 {
+            continue;
+        }
+        match name.as_str() {
+            "br" => out.push('\n'),
+            "li" if !closing => out.push_str("\n- "),
+            "a" if !closing => href_stack.push((html_attr(body, "href"), out.len())),
+            "a" => {
+                if let Some((Some(href), start)) = href_stack.pop() {
+                    let text = out[start..].trim().to_string();
+                    let href = decode_html_entities(&href);
+                    if !href.is_empty() && !href.starts_with('#') && text != href {
+                        if text.is_empty() {
+                            out.push_str(&href);
+                        } else {
+                            out.push_str(&format!(" <{href}>"));
+                        }
+                    }
+                }
+            }
+            n if BLOCK.contains(&n) => out.push('\n'),
+            _ => {}
+        }
+    }
+    if skip_depth == 0 {
+        out.push_str(&decode_html_entities(rest));
+    }
+    collapse_blank_lines(&out)
+}
+
+/// The value of attribute `name` in the inside of a start tag (`a href="x"`).
+fn html_attr(tag: &str, name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(pos) = lower[from..].find(name) {
+        let at = from + pos;
+        from = at + name.len();
+        let before_ok = at == 0 || lower.as_bytes()[at - 1].is_ascii_whitespace();
+        let rest = lower[from..].trim_start();
+        if !before_ok || !rest.starts_with('=') {
+            continue;
+        }
+        let value_start = tag.len() - rest.len() + 1;
+        let value = tag[value_start..].trim_start();
+        return Some(match value.chars().next() {
+            Some(q @ ('"' | '\'')) => value[1..].split(q).next().unwrap_or("").to_string(),
+            _ => value
+                .split(|c: char| c.is_whitespace() || c == '>')
+                .next()
+                .unwrap_or("")
+                .to_string(),
+        });
+    }
+    None
+}
+
+/// Decode the common named entities and every numeric one (`&#39;`, `&#x27;`).
+fn decode_html_entities(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let tail = &rest[amp..];
+        let decoded = tail.find(';').filter(|&semi| semi <= 10).and_then(|semi| {
+            let entity = &tail[1..semi];
+            let ch = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "nbsp" => Some(' '),
+                _ => entity
+                    .strip_prefix("#x")
+                    .or_else(|| entity.strip_prefix("#X"))
+                    .and_then(|h| u32::from_str_radix(h, 16).ok())
+                    .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()))
+                    .and_then(char::from_u32),
+            };
+            ch.map(|c| (c, semi))
+        });
+        match decoded {
+            Some((c, semi)) => {
+                out.push(c);
+                rest = &tail[semi + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Trim trailing spaces, drop zero-width characters, and keep at most one
+/// blank line between paragraphs.
+fn collapse_blank_lines(text: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let line: String = line
+            .chars()
+            .filter(|c| {
+                !matches!(
+                    c,
+                    '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}' | '\u{feff}'
+                )
+            })
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if line.is_empty() && out.last().is_none_or(|l| l.is_empty()) {
+            continue;
+        }
+        out.push(line);
+    }
+    while out.last().is_some_and(|l| l.is_empty()) {
+        out.pop();
+    }
+    out.join("\n")
 }
 
 #[cfg(test)]
@@ -4619,5 +4896,81 @@ mod fork_tests {
         let ids = parse_send_as_response(&usable_send_as(&body));
         let emails: Vec<&str> = ids.iter().map(|i| i.mailbox.email.as_str()).collect();
         assert_eq!(emails, vec!["me@example.com", "x@example.com"]);
+    }
+
+    // --- gmail_read body selection (upstream googleworkspace/cli#889) ---
+
+    #[test]
+    fn test_select_read_body_html_only_is_converted_not_snippet() {
+        let (body, source) = select_read_body(
+            None,
+            Some("<p>Hello</p><p>See <a href=\"https://ex.com/r\">the report</a></p>"),
+            "Hello See the rep",
+            false,
+        );
+        assert_eq!(source, "text/html");
+        assert_eq!(body, "Hello\n\nSee the report <https://ex.com/r>");
+    }
+
+    #[test]
+    fn test_select_read_body_stub_plain_loses_to_rich_html() {
+        let html = format!(
+            "<div>{}</div><a href=\"https://ex.com/x\">open</a>",
+            "word ".repeat(40)
+        );
+        let (body, source) = select_read_body(Some("View in browser."), Some(&html), "s", false);
+        assert_eq!(source, "text/html");
+        assert!(body.contains("open <https://ex.com/x>"));
+    }
+
+    #[test]
+    fn test_select_read_body_keeps_substantial_plain() {
+        let (body, source) = select_read_body(
+            Some("Dear Bob,\nthe meeting moved to 3pm.\n"),
+            Some("<p>Dear Bob,</p><p>the meeting moved to <b>3pm</b>.</p>"),
+            "s",
+            false,
+        );
+        assert_eq!(source, "text/plain");
+        assert!(body.starts_with("Dear Bob,"));
+    }
+
+    #[test]
+    fn test_select_read_body_falls_back_to_snippet_and_says_so() {
+        assert_eq!(
+            select_read_body(None, Some("  "), "snip", false),
+            ("snip".to_string(), "snippet")
+        );
+        // use_html returns the raw HTML when present.
+        assert_eq!(
+            select_read_body(Some("p"), Some("<b>h</b>"), "s", true),
+            ("<b>h</b>".to_string(), "text/html")
+        );
+    }
+
+    #[test]
+    fn test_html_to_text_entities_hidden_parts_and_lists() {
+        let html = "<html><head><title>T</title><style>p{color:red}</style></head><body>\
+            <script>var a = '<p>';</script><!-- c > d -->\
+            <p>It&#39;s &amp; &#x41;&nbsp;b</p><ul><li>one</li><li>two</li></ul>\
+            <a href='https://ex.com/a'>https://ex.com/a</a>\u{2060}<br>end</body></html>";
+        assert_eq!(
+            html_to_text(html),
+            "It's & A b\n\n- one\n- two\nhttps://ex.com/a\nend"
+        );
+    }
+
+    #[test]
+    fn test_build_read_result_reports_body_source() {
+        let original = OriginalMessage {
+            message_id: "<m@example.com>".to_string(),
+            from: Mailbox::parse("alice@example.com"),
+            body_text: "snippet only".to_string(),
+            body_html: Some("<p>full <b>html</b> body</p>".to_string()),
+            ..Default::default()
+        };
+        let result = build_read_result(&original, None, false, false);
+        assert_eq!(result["body"], "full html body");
+        assert_eq!(result["body_source"], "text/html");
     }
 }
