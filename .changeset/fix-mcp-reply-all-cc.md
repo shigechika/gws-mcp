@@ -12,6 +12,8 @@ builds the recipients with the same functions as the CLI helper
 From), the original To and CC stay on CC, the user's primary address and From
 alias are excluded, a reply to one's own message goes back to its original
 recipients, and duplicates are dropped across fields (To > CC > BCC). When nobody is left on
-To (the Reply-To was the user, or a message sent only to oneself), the remaining
-CC recipients become To instead of the reply failing. Related
+To (the Reply-To was the user, or a message sent only to oneself), the original CC
+recipients become To instead of the reply failing (the caller's extra `cc` stays
+on CC and is never promoted). Reply-all now fails when the user's own address
+cannot be read, like `gmail +reply-all`, instead of risking mail to oneself. Related
 to upstream googleworkspace/cli#911.
