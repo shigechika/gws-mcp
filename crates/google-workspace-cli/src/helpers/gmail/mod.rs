@@ -2434,7 +2434,7 @@ mod tests {
 
     #[test]
     fn test_build_read_result_text_with_headers() {
-        let result = build_read_result(&sample_original(), Some("plain body"), false, true);
+        let result = build_read_result(&sample_original(), Some("plain body"), "s", false, true);
         assert_eq!(result["message_id"], "<msg@example.com>");
         assert_eq!(result["thread_id"], "thread-1");
         assert_eq!(result["subject"], "Re: test");
@@ -2455,7 +2455,7 @@ mod tests {
 
     #[test]
     fn test_build_read_result_html_body() {
-        let result = build_read_result(&sample_original(), Some("plain body"), true, false);
+        let result = build_read_result(&sample_original(), Some("plain body"), "s", true, false);
         assert_eq!(result["body"], "<p>html body</p>");
     }
 
@@ -2463,13 +2463,13 @@ mod tests {
     fn test_build_read_result_html_falls_back_to_text_when_empty() {
         let mut original = sample_original();
         original.body_html = Some("   ".to_string()); // whitespace-only HTML
-        let result = build_read_result(&original, Some("plain body"), true, false);
+        let result = build_read_result(&original, Some("plain body"), "s", true, false);
         assert_eq!(result["body"], "plain body");
     }
 
     #[test]
     fn test_build_read_result_omits_headers_when_disabled() {
-        let result = build_read_result(&sample_original(), Some("plain body"), false, false);
+        let result = build_read_result(&sample_original(), Some("plain body"), "s", false, false);
         // Body and identifiers are always present; headers are omitted.
         assert_eq!(result["body"], "plain body");
         assert_eq!(result["message_id"], "<msg@example.com>");
@@ -2488,7 +2488,7 @@ mod tests {
             body_text: "b".to_string(),
             ..Default::default()
         };
-        let result = build_read_result(&original, Some("b"), false, true);
+        let result = build_read_result(&original, Some("b"), "s", false, true);
         // No thread_id, cc, or date on this message → keys absent, not null.
         assert!(result.get("thread_id").is_none());
         assert!(result.get("cc").is_none());
@@ -4470,10 +4470,12 @@ pub(crate) async fn mcp_read_message(
         .get("payload")
         .map(extract_payload_contents)
         .and_then(|c| c.body_text);
+    let snippet = msg.get("snippet").and_then(|v| v.as_str()).unwrap_or("");
 
     Ok(build_read_result(
         &original,
         plain.as_deref(),
+        snippet,
         use_html,
         include_headers,
     ))
@@ -4522,15 +4524,11 @@ async fn mcp_fetch_message_json(
 fn build_read_result(
     original: &OriginalMessage,
     plain: Option<&str>,
+    snippet: &str,
     use_html: bool,
     include_headers: bool,
 ) -> Value {
-    let (body, source) = select_read_body(
-        plain,
-        original.body_html.as_deref(),
-        &original.body_text,
-        use_html,
-    );
+    let (body, source) = select_read_body(plain, original.body_html.as_deref(), snippet, use_html);
 
     let mut result = serde_json::Map::new();
     result.insert("message_id".to_string(), json!(original.message_id));
@@ -4586,8 +4584,14 @@ fn select_read_body(
         }
     }
     let html_text = html.map(html_to_text).filter(|t| !t.trim().is_empty());
+    // The stub test compares visible text only: link targets appended by the
+    // conversion (often long tracking URLs) do not make the HTML "richer".
+    let html_visible = html.map(|h| html_to_text_inner(h, false));
     match (plain, html_text) {
-        (Some(p), Some(h)) if p.trim().chars().count() * 3 < h.trim().chars().count() => {
+        (Some(p), Some(h))
+            if p.trim().chars().count() * 3
+                < html_visible.as_deref().unwrap_or("").trim().chars().count() =>
+        {
             (h, "text/html")
         }
         (Some(p), _) => (p.to_string(), "text/plain"),
@@ -4602,6 +4606,11 @@ fn select_read_body(
 /// bare URL when the text is the URL), entities (named and numeric) are
 /// decoded, and runs of blank lines are collapsed.
 fn html_to_text(html: &str) -> String {
+    html_to_text_inner(html, true)
+}
+
+/// [`html_to_text`], optionally without the link targets.
+fn html_to_text_inner(html: &str, keep_links: bool) -> String {
     const BLOCK: &[&str] = &[
         "p",
         "div",
@@ -4623,7 +4632,7 @@ fn html_to_text(html: &str) -> String {
         "pre",
         "hr",
     ];
-    const SKIP: &[&str] = &["head", "style", "script", "title"];
+    const SKIP: &[&str] = &["head", "title"];
     let mut out = String::with_capacity(html.len());
     let mut skip_depth = 0usize;
     let mut href_stack: Vec<(Option<String>, usize)> = Vec::new();
@@ -4658,6 +4667,21 @@ fn html_to_text(html: &str) -> String {
             .take_while(|c| c.is_ascii_alphanumeric())
             .collect::<String>()
             .to_ascii_lowercase();
+        if !closing && matches!(name.as_str(), "script" | "style") && !body.ends_with('/') {
+            // Raw text: a '<' inside (e.g. `a < b`) is not a tag, so jump to
+            // the matching close tag instead of parsing the contents.
+            let close = format!("</{name}");
+            match rest.to_ascii_lowercase().find(&close) {
+                Some(pos) => {
+                    let after_close = &rest[pos..];
+                    rest = after_close
+                        .find('>')
+                        .map_or("", |gt| &after_close[gt + 1..]);
+                }
+                None => rest = "",
+            }
+            continue;
+        }
         if SKIP.contains(&name.as_str()) {
             if closing {
                 skip_depth = skip_depth.saturating_sub(1);
@@ -4672,7 +4696,7 @@ fn html_to_text(html: &str) -> String {
         match name.as_str() {
             "br" => out.push('\n'),
             "li" if !closing => out.push_str("\n- "),
-            "a" if !closing => href_stack.push((html_attr(body, "href"), out.len())),
+            "a" if !closing && keep_links => href_stack.push((html_attr(body, "href"), out.len())),
             "a" => {
                 if let Some((Some(href), start)) = href_stack.pop() {
                     let text = out[start..].trim().to_string();
@@ -4961,6 +4985,29 @@ mod fork_tests {
     }
 
     #[test]
+    fn test_select_read_body_empty_plain_uses_real_snippet() {
+        assert_eq!(
+            select_read_body(Some("  \n"), None, "real snippet", false),
+            ("real snippet".to_string(), "snippet")
+        );
+    }
+
+    #[test]
+    fn test_html_to_text_script_with_less_than_keeps_body() {
+        let html = "<script>if (a < b) foo()</script><style>a>b{}</style><p>Message</p>";
+        assert_eq!(html_to_text(html), "Message");
+    }
+
+    #[test]
+    fn test_select_read_body_long_link_does_not_beat_short_plain() {
+        let url = format!("https://track.example.com/{}", "x".repeat(200));
+        let html = format!("<p>Meeting at <a href=\"{url}\">3pm</a></p>");
+        let (body, source) = select_read_body(Some("Meeting at 3pm"), Some(&html), "s", false);
+        assert_eq!(source, "text/plain");
+        assert_eq!(body, "Meeting at 3pm");
+    }
+
+    #[test]
     fn test_build_read_result_reports_body_source() {
         let original = OriginalMessage {
             message_id: "<m@example.com>".to_string(),
@@ -4969,7 +5016,7 @@ mod fork_tests {
             body_html: Some("<p>full <b>html</b> body</p>".to_string()),
             ..Default::default()
         };
-        let result = build_read_result(&original, None, false, false);
+        let result = build_read_result(&original, None, "snippet only", false, false);
         assert_eq!(result["body"], "full html body");
         assert_eq!(result["body_source"], "text/html");
     }
