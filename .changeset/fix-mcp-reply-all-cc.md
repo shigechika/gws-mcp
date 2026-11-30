@@ -27,3 +27,11 @@ oneself (reply-all too). The caller's extra `cc` never includes the user's own
 addresses. The reply is sent from the send-as
 identity the original was sent from or addressed to, falling back to the
 default identity. The CLI `+reply` is unchanged.
+
+When a reply-all leaves nobody on To because the Reply-To is the user's own
+address, the original sender (unless it is the user) is answered together with
+the original CC. A single reply to the user's own message falls back from the
+original To to its CC, then to the user (CC-only or Bcc-only messages). Send-as
+aliases whose verification is still pending are not used as From, and the
+sendAs list is read once per reply. The fork-only code stays in the MCP bridge
+blocks at the end of the files.

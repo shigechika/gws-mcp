@@ -2074,64 +2074,6 @@ TIPS:
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn identity(email: &str, is_default: bool) -> SendAsIdentity {
-        SendAsIdentity {
-            mailbox: Mailbox::parse(email),
-            is_default,
-        }
-    }
-
-    #[test]
-    fn test_pick_reply_identity() {
-        let ids = [
-            identity("me@example.com", true),
-            identity("x@example.com", false),
-        ];
-        let picked = |from: &str, to: &[&str], cc: &[&str]| {
-            let original = OriginalMessage {
-                from: Mailbox::parse(from),
-                to: to.iter().map(|e| Mailbox::parse(e)).collect(),
-                cc: if cc.is_empty() {
-                    None
-                } else {
-                    Some(cc.iter().map(|e| Mailbox::parse(e)).collect())
-                },
-                ..Default::default()
-            };
-            pick_reply_identity(&original, &ids).map(|v| v[0].email.clone())
-        };
-        // Sent from the alias, addressed to the alias (To or CC): reply from it.
-        assert_eq!(
-            picked("x@example.com", &["b@example.com"], &[]).as_deref(),
-            Some("x@example.com")
-        );
-        assert_eq!(
-            picked("a@example.com", &["X@example.com"], &[]).as_deref(),
-            Some("x@example.com")
-        );
-        assert_eq!(
-            picked("a@example.com", &["b@example.com"], &["x@example.com"]).as_deref(),
-            Some("x@example.com")
-        );
-        // The earliest match wins (From, then To, then CC), even when it is
-        // the default identity.
-        assert_eq!(picked("me@example.com", &["x@example.com"], &[]), None);
-        assert_eq!(
-            picked("a@example.com", &["me@example.com"], &["x@example.com"]),
-            None
-        );
-        // Default identity or unrelated: let resolve_sender pick the default.
-        assert_eq!(picked("a@example.com", &["me@example.com"], &[]), None);
-        assert_eq!(picked("a@example.com", &["b@example.com"], &[]), None);
-        // A single identity is never picked explicitly.
-        let one = [identity("me@example.com", true)];
-        let original = OriginalMessage {
-            from: Mailbox::parse("me@example.com"),
-            ..Default::default()
-        };
-        assert!(pick_reply_identity(&original, &one).is_none());
-    }
     use std::collections::HashMap;
 
     /// Test-only wrapper: extract the plain text body from a payload using the single-pass walker.
@@ -4327,21 +4269,26 @@ pub(crate) async fn mcp_compose_reply(
 
     // 2. The user's addresses: every send-as identity (best effort) and, for
     // reply-all, the primary address (required, as in `+reply-all`).
-    let identities = fetch_send_as_identities(&client, &token)
+    let identities = mcp_fetch_usable_identities(&client, &token)
         .await
         .unwrap_or_default();
     let own_addresses: Vec<String> = identities.iter().map(|i| i.mailbox.email.clone()).collect();
     let self_email = if reply_all {
-        Some(reply::fetch_user_email(&client, &token).await?)
+        Some(reply::mcp_fetch_user_email(&client, &token).await?)
     } else {
-        reply::fetch_user_email(&client, &token).await.ok()
+        reply::mcp_fetch_user_email(&client, &token).await.ok()
     };
 
     // 3. Sender: reply from the identity the original involves (the alias it
     // was sent from, or the alias it was addressed to), as Gmail web does;
     // otherwise the default identity.
+    // The identities are already fetched; resolve_sender (which fetches them
+    // again) is only needed for a display name they do not carry.
     let picked = pick_reply_identity(&original, &identities);
-    let from_mailboxes = resolve_sender(&client, &token, picked.as_deref()).await?;
+    let from_mailboxes = match resolve_sender_from_identities(picked.as_deref(), &identities) {
+        Some(addrs) if addrs.iter().all(|m| m.name.is_some()) => Some(addrs),
+        other => resolve_sender(&client, &token, other.as_deref()).await?,
+    };
     let from_alias = from_mailboxes
         .as_ref()
         .and_then(|addrs| addrs.first())
@@ -4396,6 +4343,52 @@ pub(crate) async fn mcp_compose_reply(
     let raw_message = finalize_message(mb, body_text, false, &[])?;
 
     Ok((raw_message, original.thread_id.clone()))
+}
+
+/// Send-as identities that can be used as From: the sendAs list without the
+/// ones whose verification is still pending or was not accepted (the field is
+/// absent for the primary address).
+async fn mcp_fetch_usable_identities(
+    client: &reqwest::Client,
+    token: &str,
+) -> Result<Vec<SendAsIdentity>, GwsError> {
+    let resp = crate::client::send_with_retry(|| {
+        client
+            .get("https://gmail.googleapis.com/gmail/v1/users/me/settings/sendAs")
+            .bearer_auth(token)
+    })
+    .await
+    .map_err(|e| GwsError::Other(anyhow::anyhow!("Failed to fetch sendAs: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(GwsError::Other(anyhow::anyhow!(
+            "sendAs list failed: HTTP {}",
+            resp.status()
+        )));
+    }
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| GwsError::Other(anyhow::anyhow!("Failed to parse sendAs response: {e}")))?;
+    Ok(parse_send_as_response(&usable_send_as(&body)))
+}
+
+/// Keep only the sendAs entries that are accepted (or carry no status).
+fn usable_send_as(body: &Value) -> Value {
+    let entries: Vec<Value> = body
+        .get("sendAs")
+        .and_then(|v| v.as_array())
+        .map(|list| {
+            list.iter()
+                .filter(|e| {
+                    e.get("verificationStatus")
+                        .and_then(|v| v.as_str())
+                        .is_none_or(|s| s == "accepted")
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    json!({ "sendAs": entries })
 }
 
 /// The send-as identity a reply to `original` should come from: the one the
@@ -4490,4 +4483,79 @@ fn build_read_result(original: &OriginalMessage, use_html: bool, include_headers
     }
     result.insert("body".to_string(), json!(body));
     Value::Object(result)
+}
+
+#[cfg(test)]
+mod fork_tests {
+    use super::*;
+
+    fn identity(email: &str, is_default: bool) -> SendAsIdentity {
+        SendAsIdentity {
+            mailbox: Mailbox::parse(email),
+            is_default,
+        }
+    }
+
+    #[test]
+    fn test_pick_reply_identity() {
+        let ids = [
+            identity("me@example.com", true),
+            identity("x@example.com", false),
+        ];
+        let picked = |from: &str, to: &[&str], cc: &[&str]| {
+            let original = OriginalMessage {
+                from: Mailbox::parse(from),
+                to: to.iter().map(|e| Mailbox::parse(e)).collect(),
+                cc: if cc.is_empty() {
+                    None
+                } else {
+                    Some(cc.iter().map(|e| Mailbox::parse(e)).collect())
+                },
+                ..Default::default()
+            };
+            pick_reply_identity(&original, &ids).map(|v| v[0].email.clone())
+        };
+        // Sent from the alias, addressed to the alias (To or CC): reply from it.
+        assert_eq!(
+            picked("x@example.com", &["b@example.com"], &[]).as_deref(),
+            Some("x@example.com")
+        );
+        assert_eq!(
+            picked("a@example.com", &["X@example.com"], &[]).as_deref(),
+            Some("x@example.com")
+        );
+        assert_eq!(
+            picked("a@example.com", &["b@example.com"], &["x@example.com"]).as_deref(),
+            Some("x@example.com")
+        );
+        // The earliest match wins (From, then To, then CC), even when it is
+        // the default identity.
+        assert_eq!(picked("me@example.com", &["x@example.com"], &[]), None);
+        assert_eq!(
+            picked("a@example.com", &["me@example.com"], &["x@example.com"]),
+            None
+        );
+        // Default identity or unrelated: let resolve_sender pick the default.
+        assert_eq!(picked("a@example.com", &["me@example.com"], &[]), None);
+        assert_eq!(picked("a@example.com", &["b@example.com"], &[]), None);
+        // A single identity is never picked explicitly.
+        let one = [identity("me@example.com", true)];
+        let original = OriginalMessage {
+            from: Mailbox::parse("me@example.com"),
+            ..Default::default()
+        };
+        assert!(pick_reply_identity(&original, &one).is_none());
+    }
+
+    #[test]
+    fn test_usable_send_as_drops_pending_identities() {
+        let body = json!({ "sendAs": [
+            { "sendAsEmail": "me@example.com", "isDefault": true },
+            { "sendAsEmail": "x@example.com", "verificationStatus": "accepted" },
+            { "sendAsEmail": "p@example.com", "verificationStatus": "pending" }
+        ]});
+        let ids = parse_send_as_response(&usable_send_as(&body));
+        let emails: Vec<&str> = ids.iter().map(|i| i.mailbox.email.as_str()).collect();
+        assert_eq!(emails, vec!["me@example.com", "x@example.com"]);
+    }
 }
