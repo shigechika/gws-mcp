@@ -4696,6 +4696,9 @@ fn html_to_text_inner(html: &str, keep_links: bool) -> String {
         match name.as_str() {
             "br" => out.push('\n'),
             "li" if !closing => out.push_str("\n- "),
+            "td" | "th" if !closing => out.push(' '),
+            // One line per table row: break after a row, not before it.
+            "tr" if !closing => {}
             "a" if !closing && keep_links => href_stack.push((html_attr(body, "href"), out.len())),
             "a" => {
                 if let Some((Some(href), start)) = href_stack.pop() {
@@ -4755,14 +4758,9 @@ fn decode_html_entities(text: &str) -> String {
         let tail = &rest[amp..];
         let decoded = tail.find(';').filter(|&semi| semi <= 10).and_then(|semi| {
             let entity = &tail[1..semi];
-            let ch = match entity {
-                "amp" => Some('&'),
-                "lt" => Some('<'),
-                "gt" => Some('>'),
-                "quot" => Some('"'),
-                "apos" => Some('\''),
-                "nbsp" => Some(' '),
-                _ => entity
+            let ch = match named_entity(entity) {
+                Some(c) => Some(c),
+                None => entity
                     .strip_prefix("#x")
                     .or_else(|| entity.strip_prefix("#X"))
                     .and_then(|h| u32::from_str_radix(h, 16).ok())
@@ -4786,19 +4784,142 @@ fn decode_html_entities(text: &str) -> String {
     out
 }
 
-/// Trim trailing spaces, drop zero-width characters, and keep at most one
+/// The character of a named HTML entity: the markup ones and the named
+/// entities common in mail (Latin-1 letters and symbols, typographic quotes
+/// and dashes, arrows, a few currency and math signs). Others stay as written.
+fn named_entity(name: &str) -> Option<char> {
+    Some(match name {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" => '\u{a0}',
+        "ensp" => '\u{2002}',
+        "emsp" => '\u{2003}',
+        "thinsp" => '\u{2009}',
+        "shy" => '\u{ad}',
+        "copy" => '©',
+        "reg" => '®',
+        "trade" => '™',
+        "deg" => '°',
+        "plusmn" => '±',
+        "times" => '×',
+        "divide" => '÷',
+        "micro" => 'µ',
+        "para" => '¶',
+        "sect" => '§',
+        "middot" => '·',
+        "bull" => '•',
+        "hellip" => '…',
+        "ndash" => '–',
+        "mdash" => '—',
+        "lsquo" => '‘',
+        "rsquo" => '’',
+        "sbquo" => '‚',
+        "ldquo" => '“',
+        "rdquo" => '”',
+        "bdquo" => '„',
+        "laquo" => '«',
+        "raquo" => '»',
+        "lsaquo" => '‹',
+        "rsaquo" => '›',
+        "prime" => '′',
+        "Prime" => '″',
+        "dagger" => '†',
+        "Dagger" => '‡',
+        "permil" => '‰',
+        "larr" => '←',
+        "rarr" => '→',
+        "uarr" => '↑',
+        "darr" => '↓',
+        "harr" => '↔',
+        "euro" => '€',
+        "pound" => '£',
+        "yen" => '¥',
+        "cent" => '¢',
+        "curren" => '¤',
+        "iexcl" => '¡',
+        "iquest" => '¿',
+        "ordf" => 'ª',
+        "ordm" => 'º',
+        "sup1" => '¹',
+        "sup2" => '²',
+        "sup3" => '³',
+        "frac14" => '¼',
+        "frac12" => '½',
+        "frac34" => '¾',
+        "szlig" => 'ß',
+        "Agrave" => 'À',
+        "Aacute" => 'Á',
+        "Acirc" => 'Â',
+        "Atilde" => 'Ã',
+        "Auml" => 'Ä',
+        "Aring" => 'Å',
+        "AElig" => 'Æ',
+        "Ccedil" => 'Ç',
+        "Egrave" => 'È',
+        "Eacute" => 'É',
+        "Ecirc" => 'Ê',
+        "Euml" => 'Ë',
+        "Igrave" => 'Ì',
+        "Iacute" => 'Í',
+        "Icirc" => 'Î',
+        "Iuml" => 'Ï',
+        "Ntilde" => 'Ñ',
+        "Ograve" => 'Ò',
+        "Oacute" => 'Ó',
+        "Ocirc" => 'Ô',
+        "Otilde" => 'Õ',
+        "Ouml" => 'Ö',
+        "Oslash" => 'Ø',
+        "Ugrave" => 'Ù',
+        "Uacute" => 'Ú',
+        "Ucirc" => 'Û',
+        "Uuml" => 'Ü',
+        "Yacute" => 'Ý',
+        "agrave" => 'à',
+        "aacute" => 'á',
+        "acirc" => 'â',
+        "atilde" => 'ã',
+        "auml" => 'ä',
+        "aring" => 'å',
+        "aelig" => 'æ',
+        "ccedil" => 'ç',
+        "egrave" => 'è',
+        "eacute" => 'é',
+        "ecirc" => 'ê',
+        "euml" => 'ë',
+        "igrave" => 'ì',
+        "iacute" => 'í',
+        "icirc" => 'î',
+        "iuml" => 'ï',
+        "ntilde" => 'ñ',
+        "ograve" => 'ò',
+        "oacute" => 'ó',
+        "ocirc" => 'ô',
+        "otilde" => 'õ',
+        "ouml" => 'ö',
+        "oslash" => 'ø',
+        "ugrave" => 'ù',
+        "uacute" => 'ú',
+        "ucirc" => 'û',
+        "uuml" => 'ü',
+        "yacute" => 'ý',
+        "yuml" => 'ÿ',
+        _ => return None,
+    })
+}
+
+/// Trim trailing spaces, drop zero-width spaces and word joiners (not the
+/// joiners U+200C/U+200D, which shape emoji and scripts), and keep at most one
 /// blank line between paragraphs.
 fn collapse_blank_lines(text: &str) -> String {
     let mut out: Vec<String> = Vec::new();
     for line in text.lines() {
         let line: String = line
             .chars()
-            .filter(|c| {
-                !matches!(
-                    c,
-                    '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}' | '\u{feff}'
-                )
-            })
+            .filter(|c| !matches!(c, '\u{200b}' | '\u{2060}' | '\u{feff}'))
             .collect::<String>()
             .split_whitespace()
             .collect::<Vec<_>>()
@@ -5005,6 +5126,17 @@ mod fork_tests {
         let (body, source) = select_read_body(Some("Meeting at 3pm"), Some(&html), "s", false);
         assert_eq!(source, "text/plain");
         assert_eq!(body, "Meeting at 3pm");
+    }
+
+    #[test]
+    fn test_html_to_text_named_entities_joiners_and_table_cells() {
+        let html = "<p>Caf&eacute; &mdash; &copy; &euro;5 &unknown;</p>\
+            <p>\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}</p>\
+            <table><tr><th>Name</th><th>Price</th></tr><tr><td>Tea</td><td>3</td></tr></table>";
+        assert_eq!(
+            html_to_text(html),
+            "Café — © €5 &unknown;\n\n\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\n\nName Price\nTea 3"
+        );
     }
 
     #[test]
