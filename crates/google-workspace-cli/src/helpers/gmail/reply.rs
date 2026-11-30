@@ -290,12 +290,14 @@ fn build_reply_all_recipients(
 /// To, CC and BCC of a reply, in that order.
 pub(super) type FinalRecipients = (Vec<Mailbox>, Vec<Mailbox>, Vec<Mailbox>);
 
-/// Final To/CC/BCC of a reply, shared by `+reply`/`+reply-all` and the MCP
-/// `gmail_reply` tool so both follow the same reply-all semantics: To is the
+/// Final To/CC/BCC of a reply for the MCP `gmail_reply` tool, built from the
+/// same functions as `+reply`/`+reply-all` so both follow the same reply-all
+/// semantics: To is the
 /// Reply-To (or From) of the original, the original To and CC stay on CC, the
 /// user (primary address and From alias) is excluded, a reply to one's own
 /// message goes back to its original recipients, and duplicates are dropped
-/// across fields (To > CC > BCC).
+/// across fields (To > CC > BCC). If no To recipient remains, the CC
+/// recipients are moved to To.
 pub(super) fn reply_recipients(
     original: &OriginalMessage,
     reply_all: bool,
@@ -312,11 +314,14 @@ pub(super) fn reply_recipients(
             cc: extra_cc.map(|c| c.to_vec()),
         }
     };
-    Ok(dedup_recipients(
-        &recipients.to,
-        recipients.cc.as_deref(),
-        bcc,
-    ))
+    let (to, cc, bcc) = dedup_recipients(&recipients.to, recipients.cc.as_deref(), bcc);
+    // When nobody is left on To (the Reply-To was the user, or a message the
+    // user sent only to themselves), the remaining CC recipients become To
+    // rather than leaving a reply with no To.
+    if to.is_empty() && !cc.is_empty() {
+        return Ok((cc, Vec::new(), bcc));
+    }
+    Ok((to, cc, bcc))
 }
 
 /// Deduplicate recipients across To, CC, and BCC fields.
@@ -679,6 +684,34 @@ mod tests {
         assert_eq!(emails(&to), vec!["a@example.com"]);
         assert_eq!(emails(&cc), vec!["b@example.com", "d@example.com"]);
         assert_eq!(emails(&bcc), vec!["e@example.com"]);
+    }
+
+    #[test]
+    fn test_reply_recipients_promotes_cc_when_to_is_empty() {
+        // A message the user sent only to themselves, with B on CC.
+        let original = OriginalMessage {
+            from: Mailbox::parse("me@example.com"),
+            to: vec![Mailbox::parse("me@example.com")],
+            cc: Some(vec![Mailbox::parse("b@example.com")]),
+            ..Default::default()
+        };
+        let (to, cc, _) =
+            reply_recipients(&original, true, None, None, Some("me@example.com"), None).unwrap();
+        assert_eq!(emails(&to), vec!["b@example.com"]);
+        assert!(cc.is_empty());
+
+        // Reply-To pointing back at the user.
+        let original = OriginalMessage {
+            from: Mailbox::parse("a@example.com"),
+            reply_to: Some(vec![Mailbox::parse("me@example.com")]),
+            to: vec![Mailbox::parse("me@example.com")],
+            cc: Some(vec![Mailbox::parse("c@example.com")]),
+            ..Default::default()
+        };
+        let (to, cc, _) =
+            reply_recipients(&original, true, None, None, Some("me@example.com"), None).unwrap();
+        assert_eq!(emails(&to), vec!["c@example.com"]);
+        assert!(cc.is_empty());
     }
 
     #[test]
