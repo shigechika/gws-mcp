@@ -518,7 +518,7 @@ fn append_helper_tools(services: &[String], tools: &mut Vec<Value>) {
                     },
                     "reply_all": {
                         "type": "boolean",
-                        "description": "Reply to all recipients instead of just the sender (default: false)"
+                        "description": "Reply to all recipients instead of just the sender (default: false). Same as `gws gmail +reply-all`: To is the original Reply-To (or From), the original To and CC go on CC, and your own addresses are left out"
                     },
                     "cc": {
                         "type": "string",

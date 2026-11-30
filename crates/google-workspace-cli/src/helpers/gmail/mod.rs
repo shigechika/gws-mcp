@@ -4267,29 +4267,25 @@ pub(crate) async fn mcp_compose_reply(
     let client = crate::client::build_client()?;
     let original = fetch_message_metadata(&client, &token, message_id).await?;
 
-    // 2. Determine reply recipients
-    let to_mailboxes = if reply_all {
-        // Reply-To (or From) + original To + CC, excluding self
-        let mut recipients = match &original.reply_to {
-            Some(rt) => rt.clone(),
-            None => vec![original.from.clone()],
-        };
-        recipients.extend(original.to.iter().cloned());
-        if let Some(orig_cc) = &original.cc {
-            recipients.extend(orig_cc.iter().cloned());
-        }
-        // Best-effort self-dedup: fetch profile and exclude own address
-        if let Ok(profile_email) = fetch_self_email(&client, &token).await {
-            let lower = profile_email.to_lowercase();
-            recipients.retain(|m| m.email_lowercase() != lower);
-        }
-        recipients
+    // 2. Determine reply recipients (same semantics as `+reply-all`).
+    let from_mailboxes = resolve_sender(&client, &token, None).await?;
+    let self_email = if reply_all {
+        Some(reply::fetch_user_email(&client, &token).await?)
     } else {
-        match &original.reply_to {
-            Some(rt) => rt.clone(),
-            None => vec![original.from.clone()],
-        }
+        None
     };
+    let from_alias = from_mailboxes
+        .as_ref()
+        .and_then(|addrs| addrs.first())
+        .map(|m| m.email.as_str());
+    let (to_mailboxes, cc_mailboxes, bcc_mailboxes) = reply::reply_recipients(
+        &original,
+        reply_all,
+        cc,
+        bcc,
+        self_email.as_deref(),
+        from_alias,
+    )?;
 
     if to_mailboxes.is_empty() {
         return Err(GwsError::Validation(
@@ -4311,16 +4307,20 @@ pub(crate) async fn mcp_compose_reply(
         references: &refs,
     };
 
-    // 5. Resolve sender (RFC 2047-encoded From header with display name).
-    // Without this, the From header is absent and Gmail injects raw UTF-8 bytes,
-    // which non-SMTPUTF8 clients display as mojibake (issue #30).
-    let from_mailboxes = resolve_sender(&client, &token, None).await?;
+    // 5. The sender was resolved in step 2 (RFC 2047-encoded From header with
+    // display name). Without it, the From header is absent and Gmail injects raw
+    // UTF-8 bytes, which non-SMTPUTF8 clients display as mojibake (issue #30).
 
     // 6. Build RFC 2822 message
     let mb = mail_builder::MessageBuilder::new()
         .to(to_mb_address_list(&to_mailboxes))
         .subject(&subject);
-    let mb = apply_optional_headers(mb, from_mailboxes.as_deref(), cc, bcc);
+    let mb = apply_optional_headers(
+        mb,
+        from_mailboxes.as_deref(),
+        non_empty_slice(&cc_mailboxes),
+        non_empty_slice(&bcc_mailboxes),
+    );
     let mb = set_threading_headers(mb, &threading);
     let raw_message = finalize_message(mb, body_text, false, &[])?;
 
@@ -4396,33 +4396,4 @@ fn build_read_result(original: &OriginalMessage, use_html: bool, include_headers
     }
     result.insert("body".to_string(), json!(body));
     Value::Object(result)
-}
-
-/// Fetch the authenticated user's primary email (for self-dedup in reply-all).
-async fn fetch_self_email(client: &reqwest::Client, token: &str) -> Result<String, GwsError> {
-    let resp = crate::client::send_with_retry(|| {
-        client
-            .get("https://gmail.googleapis.com/gmail/v1/users/me/profile")
-            .bearer_auth(token)
-    })
-    .await
-    .map_err(|e| GwsError::Other(anyhow::anyhow!("Failed to fetch user profile: {e}")))?;
-
-    if !resp.status().is_success() {
-        return Err(GwsError::Other(anyhow::anyhow!(
-            "Profile fetch failed with status {}",
-            resp.status()
-        )));
-    }
-
-    let profile: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| GwsError::Other(anyhow::anyhow!("Failed to parse profile: {e}")))?;
-
-    profile
-        .get("emailAddress")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .ok_or_else(|| GwsError::Other(anyhow::anyhow!("Profile missing emailAddress")))
 }
