@@ -14,7 +14,16 @@ targets = [
 
 # Advisories — checks for known vulnerable crate versions
 [advisories]
-ignore = []
+ignore = [
+    # chrono / chrono-tz are flagged unmaintained with no replacement yet.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no safe upgrade; revisit when a successor is chosen" },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained, no safe upgrade; revisit with chrono" },
+    # rmcp 2.x: both advisories are in the MCP *client* (OAuth client SSRF, Streamable HTTP
+    # client body buffering). This crate enables only the server features
+    # (server, transport-streamable-http-server); remove when moving to rmcp >= 3.9.
+    { id = "RUSTSEC-2026-0457", reason = "rmcp OAuth client only; client features are not enabled" },
+    { id = "RUSTSEC-2026-0462", reason = "rmcp Streamable HTTP client only; client features are not enabled" },
+]
 db-urls = ["https://github.com/rustsec/advisory-db"]
 
 # Licenses — allowlist of acceptable licenses
