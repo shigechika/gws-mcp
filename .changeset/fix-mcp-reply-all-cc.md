@@ -22,6 +22,8 @@ All of the user's send-as addresses now count as "self": a message sent from a
 non-default alias is treated as the user's own (its recipients are replied to,
 the alias is not put on To), and those addresses are excluded from To/CC. A
 single (non reply-all) reply to the user's own message also goes to the
-original recipients, as Gmail web does. The reply is sent from the send-as
+original recipients, as Gmail web does, and a note to oneself is answered to
+oneself (reply-all too). The caller's extra `cc` never includes the user's own
+addresses. The reply is sent from the send-as
 identity the original was sent from or addressed to, falling back to the
 default identity. The CLI `+reply` is unchanged.

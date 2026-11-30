@@ -2114,6 +2114,13 @@ mod tests {
             picked("a@example.com", &["b@example.com"], &["x@example.com"]).as_deref(),
             Some("x@example.com")
         );
+        // The earliest match wins (From, then To, then CC), even when it is
+        // the default identity.
+        assert_eq!(picked("me@example.com", &["x@example.com"], &[]), None);
+        assert_eq!(
+            picked("a@example.com", &["me@example.com"], &["x@example.com"]),
+            None
+        );
         // Default identity or unrelated: let resolve_sender pick the default.
         assert_eq!(picked("a@example.com", &["me@example.com"], &[]), None);
         assert_eq!(picked("a@example.com", &["b@example.com"], &[]), None);
