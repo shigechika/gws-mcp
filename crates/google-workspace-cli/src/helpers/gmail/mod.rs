@@ -2935,7 +2935,8 @@ mod tests {
     fn test_from_header_with_non_ascii_display_name_is_rfc2047_encoded() {
         // Regression test for issue #30: gmail_reply MCP tool omitted the From header,
         // letting Gmail inject raw UTF-8 bytes that SMTPUTF8-unaware clients show as mojibake.
-        // After the fix, mcp_compose_reply calls resolve_sender and passes the result to
+        // After the fix, mcp_compose_reply resolves the sender (resolve_sender_from_identities)
+        // and passes the result to
         // apply_optional_headers — verify that path produces RFC 2047-encoded output.
         let sender = [Mailbox::parse("山田 太郎 <yamada@example.com>")];
         let recipient = [Mailbox::parse("bob@example.com")];
@@ -4267,29 +4268,63 @@ pub(crate) async fn mcp_compose_reply(
     let client = crate::client::build_client()?;
     let original = fetch_message_metadata(&client, &token, message_id).await?;
 
-    // 2. Determine reply recipients
-    let to_mailboxes = if reply_all {
-        // Reply-To (or From) + original To + CC, excluding self
-        let mut recipients = match &original.reply_to {
-            Some(rt) => rt.clone(),
-            None => vec![original.from.clone()],
-        };
-        recipients.extend(original.to.iter().cloned());
-        if let Some(orig_cc) = &original.cc {
-            recipients.extend(orig_cc.iter().cloned());
-        }
-        // Best-effort self-dedup: fetch profile and exclude own address
-        if let Ok(profile_email) = fetch_self_email(&client, &token).await {
-            let lower = profile_email.to_lowercase();
-            recipients.retain(|m| m.email_lowercase() != lower);
-        }
-        recipients
+    // 2. The user's addresses: every send-as identity (required: without them
+    // a message sent from an alias is not recognised as the user's own) and,
+    // for reply-all, the primary address (required, as in `+reply-all`).
+    let (all_identities, identities) = mcp_fetch_send_as(&client, &token).await?;
+    let own_addresses: Vec<String> = all_identities
+        .iter()
+        .map(|i| i.mailbox.email.clone())
+        .collect();
+    // The primary address is always in the sendAs list; the profile lookup is
+    // kept for reply-all only, as in `+reply-all`.
+    let self_email = if reply_all {
+        Some(reply::mcp_fetch_user_email(&client, &token).await?)
     } else {
-        match &original.reply_to {
-            Some(rt) => rt.clone(),
-            None => vec![original.from.clone()],
-        }
+        None
     };
+
+    // 3. Sender: reply from the identity the original involves (the alias it
+    // was sent from, or the alias it was addressed to), like Gmail web with
+    // "Reply from the same address the message was sent to"; the user's Gmail
+    // setting is not read. Otherwise the default identity.
+    // The identities are already fetched, so the From is resolved from them
+    // (resolve_sender would fetch the list again). A missing display name is
+    // filled from the People API when the profile scope is granted, as
+    // resolve_sender does (default identity only); otherwise the address
+    // goes out without a name.
+    let picked = pick_reply_identity(&original, &identities);
+    let mut from_mailboxes = resolve_sender_from_identities(picked.as_deref(), &identities);
+    // Only for the default identity: a non-default alias (a shared or role
+    // address) without a display name is sent without the user's own name.
+    if let (None, Some(addrs)) = (&picked, &from_mailboxes) {
+        if addrs.len() == 1 && addrs[0].name.is_none() {
+            let profile_scope = ["https://www.googleapis.com/auth/userinfo.profile"];
+            if let Ok(profile_token) = crate::auth::get_token(&profile_scope).await {
+                if let Ok(Some(name)) = fetch_profile_display_name(&client, &profile_token).await {
+                    from_mailboxes = Some(vec![Mailbox {
+                        name: Some(name),
+                        email: addrs[0].email.clone(),
+                    }]);
+                }
+            }
+        }
+    }
+    let from_alias = from_mailboxes
+        .as_ref()
+        .and_then(|addrs| addrs.first())
+        .map(|m| m.email.as_str());
+
+    // 4. Recipients (same semantics as `+reply-all`, see `reply_recipients`).
+    let (to_mailboxes, cc_mailboxes, bcc_mailboxes) = reply::reply_recipients(
+        &original,
+        reply_all,
+        cc,
+        bcc,
+        self_email.as_deref(),
+        from_alias,
+        &own_addresses,
+    )?;
 
     if to_mailboxes.is_empty() {
         return Err(GwsError::Validation(
@@ -4297,34 +4332,114 @@ pub(crate) async fn mcp_compose_reply(
         ));
     }
 
-    // 3. Subject
+    // 5. Subject
     let subject = if original.subject.to_lowercase().starts_with("re:") {
         original.subject.clone()
     } else {
         format!("Re: {}", original.subject)
     };
 
-    // 4. Threading headers
+    // 6. Threading headers
     let refs = build_references_chain(&original);
     let threading = ThreadingHeaders {
         in_reply_to: &original.message_id,
         references: &refs,
     };
 
-    // 5. Resolve sender (RFC 2047-encoded From header with display name).
-    // Without this, the From header is absent and Gmail injects raw UTF-8 bytes,
-    // which non-SMTPUTF8 clients display as mojibake (issue #30).
-    let from_mailboxes = resolve_sender(&client, &token, None).await?;
-
-    // 6. Build RFC 2822 message
+    // 7. Build RFC 2822 message. The From resolved in step 3 is set as an
+    // RFC 2047-encoded header with display name; without it Gmail injects raw
+    // UTF-8 bytes, which non-SMTPUTF8 clients display as mojibake (issue #30).
     let mb = mail_builder::MessageBuilder::new()
         .to(to_mb_address_list(&to_mailboxes))
         .subject(&subject);
-    let mb = apply_optional_headers(mb, from_mailboxes.as_deref(), cc, bcc);
+    let mb = apply_optional_headers(
+        mb,
+        from_mailboxes.as_deref(),
+        non_empty_slice(&cc_mailboxes),
+        non_empty_slice(&bcc_mailboxes),
+    );
     let mb = set_threading_headers(mb, &threading);
     let raw_message = finalize_message(mb, body_text, false, &[])?;
 
     Ok((raw_message, original.thread_id.clone()))
+}
+
+/// The user's send-as identities: every one (all of them are the user's own
+/// addresses) and the ones usable as From (verification accepted, or no
+/// status as for the primary address).
+async fn mcp_fetch_send_as(
+    client: &reqwest::Client,
+    token: &str,
+) -> Result<(Vec<SendAsIdentity>, Vec<SendAsIdentity>), GwsError> {
+    let resp = crate::client::send_with_retry(|| {
+        client
+            .get("https://gmail.googleapis.com/gmail/v1/users/me/settings/sendAs")
+            .bearer_auth(token)
+    })
+    .await
+    .map_err(|e| GwsError::Other(anyhow::anyhow!("Failed to fetch sendAs settings: {e}")))?;
+    if !resp.status().is_success() {
+        let status = resp.status().as_u16();
+        let body = resp
+            .text()
+            .await
+            .unwrap_or_else(|_| "(error body unreadable)".to_string());
+        return Err(build_api_error(
+            status,
+            &body,
+            "Failed to fetch sendAs settings",
+        ));
+    }
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| GwsError::Other(anyhow::anyhow!("Failed to parse sendAs response: {e}")))?;
+    Ok((
+        parse_send_as_response(&body),
+        parse_send_as_response(&usable_send_as(&body)),
+    ))
+}
+
+/// Keep only the sendAs entries that are accepted (or carry no status).
+fn usable_send_as(body: &Value) -> Value {
+    let entries: Vec<Value> = body
+        .get("sendAs")
+        .and_then(|v| v.as_array())
+        .map(|list| {
+            list.iter()
+                .filter(|e| {
+                    e.get("verificationStatus")
+                        .and_then(|v| v.as_str())
+                        .is_none_or(|s| s == "accepted")
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    json!({ "sendAs": entries })
+}
+
+/// The send-as identity a reply to `original` should come from: the one the
+/// original was sent from (a reply to the user's own message), else the first
+/// one it was addressed to (To, then CC). `None` means the default identity.
+/// Only consulted when the user has more than one identity.
+fn pick_reply_identity(
+    original: &OriginalMessage,
+    identities: &[SendAsIdentity],
+) -> Option<Vec<Mailbox>> {
+    if identities.len() < 2 {
+        return None;
+    }
+    let find = |m: &Mailbox| {
+        identities
+            .iter()
+            .find(|i| i.mailbox.email.eq_ignore_ascii_case(&m.email))
+    };
+    find(&original.from)
+        .or_else(|| original.to.iter().find_map(find))
+        .or_else(|| original.cc.iter().flatten().find_map(find))
+        .filter(|i| !i.is_default)
+        .map(|i| vec![i.mailbox.clone()])
 }
 
 /// Wrapper around the internal `build_send_metadata` for MCP use.
@@ -4398,31 +4513,111 @@ fn build_read_result(original: &OriginalMessage, use_html: bool, include_headers
     Value::Object(result)
 }
 
-/// Fetch the authenticated user's primary email (for self-dedup in reply-all).
-async fn fetch_self_email(client: &reqwest::Client, token: &str) -> Result<String, GwsError> {
-    let resp = crate::client::send_with_retry(|| {
-        client
-            .get("https://gmail.googleapis.com/gmail/v1/users/me/profile")
-            .bearer_auth(token)
-    })
-    .await
-    .map_err(|e| GwsError::Other(anyhow::anyhow!("Failed to fetch user profile: {e}")))?;
+#[cfg(test)]
+mod fork_tests {
+    use super::*;
 
-    if !resp.status().is_success() {
-        return Err(GwsError::Other(anyhow::anyhow!(
-            "Profile fetch failed with status {}",
-            resp.status()
-        )));
+    fn identity(email: &str, is_default: bool) -> SendAsIdentity {
+        SendAsIdentity {
+            mailbox: Mailbox::parse(email),
+            is_default,
+        }
     }
 
-    let profile: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| GwsError::Other(anyhow::anyhow!("Failed to parse profile: {e}")))?;
+    #[test]
+    fn test_pick_reply_identity() {
+        let ids = [
+            identity("me@example.com", true),
+            identity("x@example.com", false),
+        ];
+        let picked = |from: &str, to: &[&str], cc: &[&str]| {
+            let original = OriginalMessage {
+                from: Mailbox::parse(from),
+                to: to.iter().map(|e| Mailbox::parse(e)).collect(),
+                cc: if cc.is_empty() {
+                    None
+                } else {
+                    Some(cc.iter().map(|e| Mailbox::parse(e)).collect())
+                },
+                ..Default::default()
+            };
+            pick_reply_identity(&original, &ids).map(|v| v[0].email.clone())
+        };
+        // Sent from the alias, addressed to the alias (To or CC): reply from it.
+        assert_eq!(
+            picked("x@example.com", &["b@example.com"], &[]).as_deref(),
+            Some("x@example.com")
+        );
+        assert_eq!(
+            picked("a@example.com", &["X@example.com"], &[]).as_deref(),
+            Some("x@example.com")
+        );
+        assert_eq!(
+            picked("a@example.com", &["b@example.com"], &["x@example.com"]).as_deref(),
+            Some("x@example.com")
+        );
+        // The earliest match wins (From, then To, then CC), even when it is
+        // the default identity.
+        assert_eq!(picked("me@example.com", &["x@example.com"], &[]), None);
+        assert_eq!(
+            picked("a@example.com", &["me@example.com"], &["x@example.com"]),
+            None
+        );
+        // Default identity or unrelated: let resolve_sender pick the default.
+        assert_eq!(picked("a@example.com", &["me@example.com"], &[]), None);
+        assert_eq!(picked("a@example.com", &["b@example.com"], &[]), None);
+        // A single identity is never picked explicitly.
+        let one = [identity("me@example.com", true)];
+        let original = OriginalMessage {
+            from: Mailbox::parse("me@example.com"),
+            ..Default::default()
+        };
+        assert!(pick_reply_identity(&original, &one).is_none());
+    }
 
-    profile
-        .get("emailAddress")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .ok_or_else(|| GwsError::Other(anyhow::anyhow!("Profile missing emailAddress")))
+    #[test]
+    fn test_pending_alias_is_own_but_never_the_from() {
+        let body = json!({ "sendAs": [
+            { "sendAsEmail": "primary@example.com", "isDefault": true },
+            { "sendAsEmail": "x@example.com", "verificationStatus": "accepted" },
+            { "sendAsEmail": "pending@example.com", "verificationStatus": "pending" }
+        ]});
+        let all = parse_send_as_response(&body);
+        let usable = parse_send_as_response(&usable_send_as(&body));
+        let own: Vec<String> = all.iter().map(|i| i.mailbox.email.clone()).collect();
+        // The user sent the original from the pending alias.
+        let original = OriginalMessage {
+            from: Mailbox::parse("pending@example.com"),
+            to: vec![Mailbox::parse("bob@example.com")],
+            ..Default::default()
+        };
+        // Not chosen as From (only usable identities are candidates).
+        assert!(pick_reply_identity(&original, &usable).is_none());
+        // Still the user's own: a self-reply goes to the original To.
+        let (to, cc, _) = reply::reply_recipients(
+            &original,
+            true,
+            None,
+            None,
+            Some("primary@example.com"),
+            Some("primary@example.com"),
+            &own,
+        )
+        .unwrap();
+        let to: Vec<&str> = to.iter().map(|m| m.email.as_str()).collect();
+        assert_eq!(to, vec!["bob@example.com"]);
+        assert!(cc.is_empty());
+    }
+
+    #[test]
+    fn test_usable_send_as_drops_pending_identities() {
+        let body = json!({ "sendAs": [
+            { "sendAsEmail": "me@example.com", "isDefault": true },
+            { "sendAsEmail": "x@example.com", "verificationStatus": "accepted" },
+            { "sendAsEmail": "p@example.com", "verificationStatus": "pending" }
+        ]});
+        let ids = parse_send_as_response(&usable_send_as(&body));
+        let emails: Vec<&str> = ids.iter().map(|i| i.mailbox.email.as_str()).collect();
+        assert_eq!(emails, vec!["me@example.com", "x@example.com"]);
+    }
 }

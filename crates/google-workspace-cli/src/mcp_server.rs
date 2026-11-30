@@ -504,7 +504,7 @@ fn append_helper_tools(services: &[String], tools: &mut Vec<Value>) {
         }));
         tools.push(json!({
             "name": "gmail_reply",
-            "description": "Reply to an email within its existing thread. Automatically sets threading headers (In-Reply-To, References) and Re: subject prefix. Use gmail_users_messages_list or gmail_users_messages_get to find the message_id.",
+            "description": "Reply to an email within its existing thread. Automatically sets threading headers (In-Reply-To, References) and Re: subject prefix. Replies come from the send-as address the original was sent from or addressed to (else the default), and a reply to your own message goes to its original recipients. Fails rather than guess when your send-as addresses cannot be read. Use gmail_users_messages_list or gmail_users_messages_get to find the message_id.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -518,7 +518,7 @@ fn append_helper_tools(services: &[String], tools: &mut Vec<Value>) {
                     },
                     "reply_all": {
                         "type": "boolean",
-                        "description": "Reply to all recipients instead of just the sender (default: false)"
+                        "description": "Reply to all recipients instead of just the sender (default: false). Like `gws gmail +reply-all`: To is the original Reply-To (or From), the original To and CC go on CC, and your own addresses are left out. When nobody is left on To (the Reply-To is you), the original sender and the original To/CC become To; a reply to your own message goes to its original To (CC stays CC). The `cc` argument always stays on CC"
                     },
                     "cc": {
                         "type": "string",
