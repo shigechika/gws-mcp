@@ -4449,8 +4449,9 @@ pub(crate) fn mcp_build_send_metadata(thread_id: Option<&str>, draft: bool) -> O
 
 /// MCP-facing helper mirroring the `+read` CLI command: fetch a Gmail message
 /// and return a compact JSON object with the parsed headers and the decoded
-/// body. Defaults to the `text/plain` body (falling back to the snippet) and
-/// switches to the HTML body when `use_html` is set. Keeps the heavy raw API
+/// body chosen by [`select_read_body`] (text/plain, else the HTML part rendered
+/// to text, else the snippet; `body_source` says which), or the raw HTML when
+/// `use_html` is set. Keeps the heavy raw API
 /// payload (MIME parts, base64 blobs, DKIM/ARC headers) out of the agent's
 /// context window — the motivation behind upstream googleworkspace/cli#438.
 pub(crate) async fn mcp_read_message(
@@ -4583,25 +4584,27 @@ fn select_read_body(
             return (h.to_string(), "text/html");
         }
     }
-    let html_text = html.map(html_to_text).filter(|t| !t.trim().is_empty());
-    // The stub test compares visible text only: link targets appended by the
-    // conversion (often long tracking URLs) do not make the HTML "richer".
-    let html_visible = html.map(html_visible_text);
     // A stub is short in itself (a one-line "view in browser" placeholder),
     // not merely shorter than an HTML part padded with a disclaimer or a
-    // signature: a plain part of a few sentences is always kept.
+    // signature: a plain part of a few sentences is always kept, and the HTML
+    // is then not rendered at all.
     const STUB_MAX_CHARS: usize = 120;
-    match (plain, html_text) {
-        (Some(p), Some(h))
-            if p.trim().chars().count() < STUB_MAX_CHARS
-                && p.trim().chars().count() * 3
-                    < html_visible.as_deref().unwrap_or("").trim().chars().count() =>
-        {
-            (h, "text/html")
+    if let Some(p) = plain {
+        let plain_chars = p.trim().chars().count();
+        // The stub test compares visible text only: link targets added by
+        // the conversion (often long tracking URLs) do not make it "richer".
+        let is_stub = plain_chars < STUB_MAX_CHARS
+            && html.is_some_and(|h| plain_chars * 3 < html_visible_text(h).chars().count());
+        if !is_stub {
+            return (p.to_string(), "text/plain");
         }
-        (Some(p), _) => (p.to_string(), "text/plain"),
-        (None, Some(h)) => (h, "text/html"),
-        (None, None) => (snippet.to_string(), "snippet"),
+    }
+    match html.map(html_to_text).filter(|t| !t.is_empty()) {
+        Some(h) => (h, "text/html"),
+        None => match plain {
+            Some(p) => (p.to_string(), "text/plain"),
+            None => (snippet.to_string(), "snippet"),
+        },
     }
 }
 
@@ -4634,26 +4637,15 @@ fn render_html(html: &str, decorate: bool) -> String {
         .no_link_wrapping()
         .allow_width_overflow()
         .link_footnotes(decorate);
+    // Constant, valid CSS: a parse failure is a bug in this line.
     let config = config
         .add_agent_css("[hidden] { display: none; }")
-        .unwrap_or_else(|_| {
-            html2text::config::plain()
-                .use_doc_css()
-                .no_table_borders()
-                .no_link_wrapping()
-                .allow_width_overflow()
-                .link_footnotes(decorate)
-        });
-    let rendered = config
+        .expect("agent CSS for [hidden] parses");
+    config
         .string_from_read(html.as_bytes(), WIDTH)
-        .unwrap_or_default();
-    collapse_blank_lines(&rendered)
-}
-
-/// Drop the trailing blank lines html2text leaves; everything else, including
-/// whitespace inside `<pre>`, is kept as rendered.
-fn collapse_blank_lines(text: &str) -> String {
-    text.trim_end().to_string()
+        .unwrap_or_default()
+        .trim_end()
+        .to_string()
 }
 
 #[cfg(test)]
