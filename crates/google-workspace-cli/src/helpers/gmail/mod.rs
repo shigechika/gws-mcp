@@ -4270,12 +4270,17 @@ pub(crate) async fn mcp_compose_reply(
     // 2. The user's addresses: every send-as identity (required: without them
     // a message sent from an alias is not recognised as the user's own) and,
     // for reply-all, the primary address (required, as in `+reply-all`).
-    let identities = mcp_fetch_usable_identities(&client, &token).await?;
-    let own_addresses: Vec<String> = identities.iter().map(|i| i.mailbox.email.clone()).collect();
+    let (all_identities, identities) = mcp_fetch_send_as(&client, &token).await?;
+    let own_addresses: Vec<String> = all_identities
+        .iter()
+        .map(|i| i.mailbox.email.clone())
+        .collect();
+    // The primary address is always in the sendAs list; the profile lookup is
+    // kept for reply-all only, as in `+reply-all`.
     let self_email = if reply_all {
         Some(reply::mcp_fetch_user_email(&client, &token).await?)
     } else {
-        reply::mcp_fetch_user_email(&client, &token).await.ok()
+        None
     };
 
     // 3. Sender: reply from the identity the original involves (the alias it
@@ -4359,31 +4364,40 @@ pub(crate) async fn mcp_compose_reply(
     Ok((raw_message, original.thread_id.clone()))
 }
 
-/// Send-as identities that can be used as From: the sendAs list without the
-/// ones whose verification is still pending or was not accepted (the field is
-/// absent for the primary address).
-async fn mcp_fetch_usable_identities(
+/// The user's send-as identities: every one (all of them are the user's own
+/// addresses) and the ones usable as From (verification accepted, or no
+/// status as for the primary address).
+async fn mcp_fetch_send_as(
     client: &reqwest::Client,
     token: &str,
-) -> Result<Vec<SendAsIdentity>, GwsError> {
+) -> Result<(Vec<SendAsIdentity>, Vec<SendAsIdentity>), GwsError> {
     let resp = crate::client::send_with_retry(|| {
         client
             .get("https://gmail.googleapis.com/gmail/v1/users/me/settings/sendAs")
             .bearer_auth(token)
     })
     .await
-    .map_err(|e| GwsError::Other(anyhow::anyhow!("Failed to fetch sendAs: {e}")))?;
+    .map_err(|e| GwsError::Other(anyhow::anyhow!("Failed to fetch sendAs settings: {e}")))?;
     if !resp.status().is_success() {
-        return Err(GwsError::Other(anyhow::anyhow!(
-            "sendAs list failed: HTTP {}",
-            resp.status()
-        )));
+        let status = resp.status().as_u16();
+        let body = resp
+            .text()
+            .await
+            .unwrap_or_else(|_| "(error body unreadable)".to_string());
+        return Err(build_api_error(
+            status,
+            &body,
+            "Failed to fetch sendAs settings",
+        ));
     }
     let body: Value = resp
         .json()
         .await
         .map_err(|e| GwsError::Other(anyhow::anyhow!("Failed to parse sendAs response: {e}")))?;
-    Ok(parse_send_as_response(&usable_send_as(&body)))
+    Ok((
+        parse_send_as_response(&body),
+        parse_send_as_response(&usable_send_as(&body)),
+    ))
 }
 
 /// Keep only the sendAs entries that are accepted (or carry no status).

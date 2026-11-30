@@ -1635,9 +1635,17 @@ pub(super) fn reply_recipients(
         own.push(Mailbox::parse(alias));
     }
     let excluded = collect_excluded_emails(Some(&own), self_email, from_alias);
+    // Addresses that can receive mail: group syntax such as
+    // `undisclosed-recipients:;` (a Bcc-only message) has no '@' and is dropped.
+    let deliverable = |list: &[Mailbox]| -> Vec<Mailbox> {
+        list.iter()
+            .filter(|m| m.email.contains('@'))
+            .cloned()
+            .collect()
+    };
     let without_own = |list: &[Mailbox]| -> Vec<Mailbox> {
         list.iter()
-            .filter(|m| !excluded.contains(&m.email_lowercase()))
+            .filter(|m| m.email.contains('@') && !excluded.contains(&m.email_lowercase()))
             .cloned()
             .collect()
     };
@@ -1653,12 +1661,13 @@ pub(super) fn reply_recipients(
             from_alias
         };
         let base = build_reply_all_recipients(original, None, Some(&own), self_email, alias)?;
-        let original_cc = base.cc.unwrap_or_default();
+        let original_cc = deliverable(&base.cc.unwrap_or_default());
         // When nobody is left on To (the Reply-To was the user, or a message
         // the user sent only to themselves), the original CC recipients become
         // To rather than leaving a reply with no To.
-        let (to, mut cc) = if !base.to.is_empty() {
-            (base.to, original_cc)
+        let base_to = deliverable(&base.to);
+        let (to, mut cc) = if !base_to.is_empty() {
+            (base_to, original_cc)
         } else {
             // Nobody on To: the Reply-To was the user's own address, or the
             // user wrote the message. Answer the original sender (when it is
@@ -1670,10 +1679,11 @@ pub(super) fn reply_recipients(
             }
             to.extend(original_cc);
             if to.is_empty() && is_self_reply {
-                to = if original.to.is_empty() {
+                let own_to = deliverable(&original.to);
+                to = if own_to.is_empty() {
                     vec![original.from.clone()]
                 } else {
-                    original.to.clone()
+                    own_to
                 };
             }
             (to, Vec::new())
@@ -1694,8 +1704,8 @@ pub(super) fn reply_recipients(
             };
             if !others.is_empty() {
                 others
-            } else if !original.to.is_empty() {
-                original.to.clone()
+            } else if !deliverable(&original.to).is_empty() {
+                deliverable(&original.to)
             } else {
                 vec![original.from.clone()]
             }
@@ -2253,6 +2263,47 @@ mod fork_tests {
             Some("me@example.com"),
             None,
             &own,
+        )
+        .unwrap();
+        assert_eq!(emails(&to), vec!["b@example.com"]);
+    }
+
+    #[test]
+    fn test_reply_recipients_bcc_only_own_message_ignores_group_syntax() {
+        // A Bcc-only message: To is the group syntax with no address.
+        let original = OriginalMessage {
+            from: Mailbox::parse("me@example.com"),
+            to: vec![Mailbox::parse("undisclosed-recipients:;")],
+            ..Default::default()
+        };
+        for reply_all in [false, true] {
+            let (to, cc, _) = reply_recipients(
+                &original,
+                reply_all,
+                None,
+                None,
+                Some("me@example.com"),
+                None,
+                &[],
+            )
+            .unwrap();
+            assert_eq!(emails(&to), vec!["me@example.com"], "reply_all={reply_all}");
+            assert!(cc.is_empty());
+        }
+
+        // Group syntax next to a real CC: the CC is answered.
+        let original = OriginalMessage {
+            cc: Some(vec![Mailbox::parse("b@example.com")]),
+            ..original
+        };
+        let (to, _, _) = reply_recipients(
+            &original,
+            false,
+            None,
+            None,
+            Some("me@example.com"),
+            None,
+            &[],
         )
         .unwrap();
         assert_eq!(emails(&to), vec!["b@example.com"]);
