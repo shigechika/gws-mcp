@@ -4284,16 +4284,21 @@ pub(crate) async fn mcp_compose_reply(
     // The identities are already fetched, so the From is resolved from them
     // (resolve_sender would fetch the list again). A missing display name is
     // filled from the People API when the profile scope is granted, as
-    // resolve_sender does; otherwise the address goes out without a name.
+    // resolve_sender does (default identity only); otherwise the address
+    // goes out without a name.
     let picked = pick_reply_identity(&original, &identities);
     let mut from_mailboxes = resolve_sender_from_identities(picked.as_deref(), &identities);
-    if let Some(addrs) = &from_mailboxes {
+    // Only for the default identity: a non-default alias (a shared or role
+    // address) without a display name is sent without the user's own name.
+    if let (None, Some(addrs)) = (&picked, &from_mailboxes) {
         if addrs.len() == 1 && addrs[0].name.is_none() {
             let profile_scope = ["https://www.googleapis.com/auth/userinfo.profile"];
             if let Ok(profile_token) = crate::auth::get_token(&profile_scope).await {
                 if let Ok(Some(name)) = fetch_profile_display_name(&client, &profile_token).await {
-                    let raw = format!("{name} <{}>", addrs[0].email);
-                    from_mailboxes = Some(vec![Mailbox::parse(&raw)]);
+                    from_mailboxes = Some(vec![Mailbox {
+                        name: Some(name),
+                        email: addrs[0].email.clone(),
+                    }]);
                 }
             }
         }

@@ -1700,7 +1700,15 @@ pub(super) fn reply_recipients(
                 vec![original.from.clone()]
             }
         } else {
-            extract_reply_to_address(original)
+            // The Reply-To (or From) without the user's own addresses; when
+            // the Reply-To was only the user, answer the original sender, as
+            // reply-all does.
+            let others = without_own(&extract_reply_to_address(original));
+            if others.is_empty() {
+                vec![original.from.clone()]
+            } else {
+                others
+            }
         };
         (to, extra_cc.map(without_own).unwrap_or_default())
     };
@@ -2205,6 +2213,49 @@ mod fork_tests {
         .unwrap();
         assert_eq!(emails(&to), vec!["a@example.com"]);
         assert_eq!(emails(&cc), vec!["b@example.com", "d@example.com"]);
+    }
+
+    #[test]
+    fn test_reply_recipients_single_reply_drops_own_reply_to() {
+        // Reply-To is only the user: answer the original sender.
+        let original = OriginalMessage {
+            from: Mailbox::parse("a@example.com"),
+            reply_to: Some(vec![Mailbox::parse("me@example.com")]),
+            to: vec![Mailbox::parse("me@example.com")],
+            ..Default::default()
+        };
+        let own = ["me@example.com".to_string()];
+        let (to, _, _) = reply_recipients(
+            &original,
+            false,
+            None,
+            None,
+            Some("me@example.com"),
+            None,
+            &own,
+        )
+        .unwrap();
+        assert_eq!(emails(&to), vec!["a@example.com"]);
+
+        // Reply-To has the user and someone else: keep the other one only.
+        let original = OriginalMessage {
+            reply_to: Some(vec![
+                Mailbox::parse("me@example.com"),
+                Mailbox::parse("b@example.com"),
+            ]),
+            ..original
+        };
+        let (to, _, _) = reply_recipients(
+            &original,
+            false,
+            None,
+            None,
+            Some("me@example.com"),
+            None,
+            &own,
+        )
+        .unwrap();
+        assert_eq!(emails(&to), vec!["b@example.com"]);
     }
 
     #[test]
