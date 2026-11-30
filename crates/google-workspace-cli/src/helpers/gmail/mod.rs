@@ -4564,8 +4564,8 @@ fn build_read_result(
 /// The body `gmail_read` returns and where it came from (`text/plain`,
 /// `text/html` or `snippet`).
 ///
-/// Plain text is preferred, but not when it is empty or a stub much shorter
-/// than the HTML alternative (some senders put a one-line placeholder in
+/// Plain text is preferred, but not when it is empty or a stub (under 120 characters
+/// and less than a third of the HTML alternative's visible text; some senders put a one-line placeholder in
 /// text/plain and the real message, with its links, in text/html): then the
 /// HTML is converted to text with [`html_to_text`]. With `use_html` the raw
 /// HTML is returned when present. The snippet (about 200 characters, cut) is
@@ -4587,10 +4587,15 @@ fn select_read_body(
     // The stub test compares visible text only: link targets appended by the
     // conversion (often long tracking URLs) do not make the HTML "richer".
     let html_visible = html.map(html_visible_text);
+    // A stub is short in itself (a one-line "view in browser" placeholder),
+    // not merely shorter than an HTML part padded with a disclaimer or a
+    // signature: a plain part of a few sentences is always kept.
+    const STUB_MAX_CHARS: usize = 120;
     match (plain, html_text) {
         (Some(p), Some(h))
-            if p.trim().chars().count() * 3
-                < html_visible.as_deref().unwrap_or("").trim().chars().count() =>
+            if p.trim().chars().count() < STUB_MAX_CHARS
+                && p.trim().chars().count() * 3
+                    < html_visible.as_deref().unwrap_or("").trim().chars().count() =>
         {
             (h, "text/html")
         }
@@ -4645,19 +4650,10 @@ fn render_html(html: &str, decorate: bool) -> String {
     collapse_blank_lines(&rendered)
 }
 
-/// Trim trailing spaces and keep at most one blank line between paragraphs.
+/// Drop the trailing blank lines html2text leaves; everything else, including
+/// whitespace inside `<pre>`, is kept as rendered.
 fn collapse_blank_lines(text: &str) -> String {
-    let mut out: Vec<&str> = Vec::new();
-    for line in text.lines().map(str::trim_end) {
-        if line.is_empty() && out.last().is_none_or(|l| l.is_empty()) {
-            continue;
-        }
-        out.push(line);
-    }
-    while out.last().is_some_and(|l| l.is_empty()) {
-        out.pop();
-    }
-    out.join("\n")
+    text.trim_end().to_string()
 }
 
 #[cfg(test)]
@@ -4794,6 +4790,25 @@ mod fork_tests {
         let (body, source) = select_read_body(Some("View in browser."), Some(&html), "s", false);
         assert_eq!(source, "text/html");
         assert!(body.contains("[open][1]") && body.contains("[1]: https://ex.com/x"));
+    }
+
+    #[test]
+    fn test_select_read_body_keeps_plain_against_padded_html() {
+        let plain = "Dear Bob, the budget review moved to Thursday 3pm in room 402. \
+            Please bring the Q3 figures and the vendor quotes we discussed. Thanks, Alice";
+        let html = format!(
+            "<p>Dear Bob, the budget review moved to Thursday.</p><p>{}</p>",
+            "CONFIDENTIALITY NOTICE: this message is intended only for the addressee. ".repeat(20)
+        );
+        let (body, source) = select_read_body(Some(plain), Some(&html), "s", false);
+        assert_eq!(source, "text/plain");
+        assert!(body.contains("room 402"));
+    }
+
+    #[test]
+    fn test_html_to_text_keeps_pre_whitespace() {
+        let text = html_to_text("<pre>a  \n\n\n    b</pre>");
+        assert_eq!(text, "a  \n\n\n    b");
     }
 
     #[test]
