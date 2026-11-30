@@ -4281,13 +4281,23 @@ pub(crate) async fn mcp_compose_reply(
     // 3. Sender: reply from the identity the original involves (the alias it
     // was sent from, or the alias it was addressed to), as Gmail web does;
     // otherwise the default identity.
-    // The identities are already fetched; resolve_sender (which fetches them
-    // again) is only needed for a display name they do not carry.
+    // The identities are already fetched, so the From is resolved from them
+    // (resolve_sender would fetch the list again). A missing display name is
+    // filled from the People API when the profile scope is granted, as
+    // resolve_sender does; otherwise the address goes out without a name.
     let picked = pick_reply_identity(&original, &identities);
-    let from_mailboxes = match resolve_sender_from_identities(picked.as_deref(), &identities) {
-        Some(addrs) if addrs.iter().all(|m| m.name.is_some()) => Some(addrs),
-        other => resolve_sender(&client, &token, other.as_deref()).await?,
-    };
+    let mut from_mailboxes = resolve_sender_from_identities(picked.as_deref(), &identities);
+    if let Some(addrs) = &from_mailboxes {
+        if addrs.len() == 1 && addrs[0].name.is_none() {
+            let profile_scope = ["https://www.googleapis.com/auth/userinfo.profile"];
+            if let Ok(profile_token) = crate::auth::get_token(&profile_scope).await {
+                if let Ok(Some(name)) = fetch_profile_display_name(&client, &profile_token).await {
+                    let raw = format!("{name} <{}>", addrs[0].email);
+                    from_mailboxes = Some(vec![Mailbox::parse(&raw)]);
+                }
+            }
+        }
+    }
     let from_alias = from_mailboxes
         .as_ref()
         .and_then(|addrs| addrs.first())
