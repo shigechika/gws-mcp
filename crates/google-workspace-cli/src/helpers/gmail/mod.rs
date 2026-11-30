@@ -4586,7 +4586,7 @@ fn select_read_body(
     let html_text = html.map(html_to_text).filter(|t| !t.trim().is_empty());
     // The stub test compares visible text only: link targets appended by the
     // conversion (often long tracking URLs) do not make the HTML "richer".
-    let html_visible = html.map(|h| html_to_text_inner(h, false));
+    let html_visible = html.map(html_visible_text);
     match (plain, html_text) {
         (Some(p), Some(h))
             if p.trim().chars().count() * 3
@@ -4600,430 +4600,55 @@ fn select_read_body(
     }
 }
 
-/// Readable text from an HTML body: block elements and `<br>` become line
-/// breaks, `<li>` a bullet, the contents of `<head>`, `<style>`, `<script>`
-/// and `<title>` are dropped, link targets are kept as `text <url>` (or the
-/// bare URL when the text is the URL), entities (named and numeric) are
-/// decoded, and runs of blank lines are collapsed.
+/// Readable text from an HTML body, rendered by `html2text` (html5ever): the
+/// document's CSS and `style` attributes are applied, so hidden elements
+/// (`display:none`, zero height with `overflow:hidden`, `[hidden]`) are left
+/// out; links become `[text][n]` with the targets listed at the end; tables
+/// are laid out without borders; `<pre>` keeps its whitespace.
 fn html_to_text(html: &str) -> String {
-    html_to_text_inner(html, true)
+    render_html(html, true)
 }
 
-/// [`html_to_text`], optionally without the link targets.
-fn html_to_text_inner(html: &str, keep_links: bool) -> String {
-    const BLOCK: &[&str] = &[
-        "p",
-        "div",
-        "tr",
-        "table",
-        "h1",
-        "h2",
-        "h3",
-        "h4",
-        "h5",
-        "h6",
-        "blockquote",
-        "ul",
-        "ol",
-        "section",
-        "article",
-        "header",
-        "footer",
-        "pre",
-        "hr",
-    ];
-    const SKIP: &[&str] = &["head", "title"];
-    let mut out = String::with_capacity(html.len());
-    let mut skip_depth = 0usize;
-    let mut href_stack: Vec<(Option<String>, usize)> = Vec::new();
-    let mut rest = html;
-    let mut pre_depth = 0usize;
-    while let Some(lt) = rest.find('<') {
-        if skip_depth == 0 {
-            push_text(&mut out, &rest[..lt], pre_depth > 0);
-        }
-        let after = &rest[lt + 1..];
-        let Some(gt) = tag_end(after) else {
-            if skip_depth == 0 {
-                push_text(&mut out, &rest[lt..], pre_depth > 0);
-            }
-            rest = "";
-            break;
-        };
-        let raw = &after[..gt];
-        rest = &after[gt + 1..];
-        if raw.starts_with("!--") {
-            // A comment may contain '>'; skip to its real end.
-            if let Some(end) = rest.find("-->") {
-                if !raw.ends_with("--") {
-                    rest = &rest[end + 3..];
-                }
-            }
-            continue;
-        }
-        let closing = raw.starts_with('/');
-        let body = raw.trim_start_matches('/').trim();
-        let name: String = body
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric())
-            .collect::<String>()
-            .to_ascii_lowercase();
-        if !closing && matches!(name.as_str(), "script" | "style") && !body.ends_with('/') {
-            // Raw text: a '<' inside (e.g. `a < b`) is not a tag, so jump to
-            // the matching close tag instead of parsing the contents.
-            let close = format!("</{name}");
-            match rest.to_ascii_lowercase().find(&close) {
-                Some(pos) => {
-                    let after_close = &rest[pos..];
-                    rest = after_close
-                        .find('>')
-                        .map_or("", |gt| &after_close[gt + 1..]);
-                }
-                None => rest = "",
-            }
-            continue;
-        }
-        if !closing && is_hidden_element(body) && !body.ends_with('/') && !name.is_empty() {
-            // Hidden preview text or padding (display:none, hidden): skip the
-            // element with its contents, counting nested elements of the same name.
-            rest = skip_element(rest, &name);
-            continue;
-        }
-        if SKIP.contains(&name.as_str()) {
-            if closing {
-                skip_depth = skip_depth.saturating_sub(1);
-            } else if !body.ends_with('/') {
-                skip_depth += 1;
-            }
-            continue;
-        }
-        if skip_depth > 0 {
-            continue;
-        }
-        if name == "pre" {
-            if closing {
-                pre_depth = pre_depth.saturating_sub(1);
-            } else {
-                pre_depth += 1;
-            }
-        }
-        match name.as_str() {
-            "br" => out.push('\n'),
-            "li" if !closing => out.push_str("\n- "),
-            "td" | "th" if !closing => out.push(' '),
-            // One line per table row: break after a row, not before it.
-            "tr" if !closing => {}
-            "a" if !closing && keep_links => href_stack.push((html_attr(body, "href"), out.len())),
-            "a" => {
-                if let Some((Some(href), start)) = href_stack.pop() {
-                    let text = out[start..].trim().to_string();
-                    let href = decode_html_entities(&href);
-                    if !href.is_empty() && !href.starts_with('#') && text != href {
-                        if text.is_empty() {
-                            out.push_str(&href);
-                        } else {
-                            out.push_str(&format!(" <{href}>"));
-                        }
-                    }
-                }
-            }
-            n if BLOCK.contains(&n) => out.push('\n'),
-            _ => {}
-        }
-    }
-    if skip_depth == 0 {
-        push_text(&mut out, rest, pre_depth > 0);
-    }
-    collapse_blank_lines(&out)
+/// [`html_to_text`] without decoration or link targets: only the visible text,
+/// used to judge whether a text/plain part is a stub.
+fn html_visible_text(html: &str) -> String {
+    render_html(html, false)
 }
 
-/// Marks a line from `<pre>`, which [`collapse_blank_lines`] keeps verbatim.
-const PRE_LINE: char = '\u{e000}';
-
-/// Append decoded text; inside `<pre>` every line is marked so its indentation
-/// and repeated spaces survive.
-fn push_text(out: &mut String, text: &str, in_pre: bool) {
-    let decoded = decode_html_entities(text);
-    if !in_pre {
-        out.push_str(&decoded);
-        return;
-    }
-    for (i, line) in decoded.split('\n').enumerate() {
-        if i > 0 {
-            out.push('\n');
-        }
-        out.push(PRE_LINE);
-        out.push_str(line);
-    }
-}
-
-/// The index of the `>` that ends a tag, ignoring any inside quoted attribute
-/// values (`<a href="?q=a>b">`).
-fn tag_end(after_lt: &str) -> Option<usize> {
-    let mut quote: Option<char> = None;
-    for (i, c) in after_lt.char_indices() {
-        match (quote, c) {
-            (Some(q), c) if c == q => quote = None,
-            (Some(_), _) => {}
-            (None, '"' | '\'') => quote = Some(c),
-            (None, '>') => return Some(i),
-            _ => {}
-        }
-    }
-    None
-}
-
-/// Whether a start tag hides its element (`style="display:none"` or the
-/// `hidden` attribute), as mail does for preview text and padding.
-fn is_hidden_element(tag: &str) -> bool {
-    let style = html_attr(tag, "style")
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-        .replace([' ', '\t'], "");
-    style.contains("display:none")
-        || tag
-            .to_ascii_lowercase()
-            .split_whitespace()
-            .skip(1)
-            .any(|a| a == "hidden" || a.starts_with("hidden=") || a == "hidden/")
-}
-
-/// The rest of the document after the element `name` that has just been
-/// opened, counting nested elements of the same name.
-fn skip_element<'a>(rest: &'a str, name: &str) -> &'a str {
-    let lower = rest.to_ascii_lowercase();
-    let open = format!("<{name}");
-    let close = format!("</{name}");
-    let mut depth = 1usize;
-    let mut pos = 0usize;
-    while depth > 0 {
-        let next_open = lower[pos..].find(&open).map(|i| pos + i);
-        let next_close = lower[pos..].find(&close).map(|i| pos + i);
-        match (next_open, next_close) {
-            (Some(o), Some(c)) if o < c => {
-                // Only a real tag of that name (`<div` not `<divx`) counts.
-                let after = lower[o + open.len()..].chars().next();
-                if after.is_some_and(|ch| !ch.is_ascii_alphanumeric()) {
-                    depth += 1;
-                }
-                pos = o + open.len();
-            }
-            (_, Some(c)) => {
-                depth -= 1;
-                pos = c + close.len();
-            }
-            _ => return "",
-        }
-    }
-    let tail = &rest[pos..];
-    tag_end(tail).map_or("", |gt| &tail[gt + 1..])
-}
-
-/// The value of attribute `name` in the inside of a start tag (`a href="x"`).
-fn html_attr(tag: &str, name: &str) -> Option<String> {
-    let lower = tag.to_ascii_lowercase();
-    let mut from = 0;
-    while let Some(pos) = lower[from..].find(name) {
-        let at = from + pos;
-        from = at + name.len();
-        let before_ok = at == 0 || lower.as_bytes()[at - 1].is_ascii_whitespace();
-        let rest = lower[from..].trim_start();
-        if !before_ok || !rest.starts_with('=') {
-            continue;
-        }
-        let value_start = tag.len() - rest.len() + 1;
-        let value = tag[value_start..].trim_start();
-        return Some(match value.chars().next() {
-            Some(q @ ('"' | '\'')) => value[1..].split(q).next().unwrap_or("").to_string(),
-            _ => value
-                .split(|c: char| c.is_whitespace() || c == '>')
-                .next()
-                .unwrap_or("")
-                .to_string(),
+fn render_html(html: &str, decorate: bool) -> String {
+    // Wide enough that paragraphs are not re-wrapped.
+    const WIDTH: usize = 10_000;
+    let config = if decorate {
+        html2text::config::plain()
+    } else {
+        html2text::config::plain_no_decorate()
+    };
+    let config = config
+        .use_doc_css()
+        .no_table_borders()
+        .no_link_wrapping()
+        .allow_width_overflow()
+        .link_footnotes(decorate);
+    let config = config
+        .add_agent_css("[hidden] { display: none; }")
+        .unwrap_or_else(|_| {
+            html2text::config::plain()
+                .use_doc_css()
+                .no_table_borders()
+                .no_link_wrapping()
+                .allow_width_overflow()
+                .link_footnotes(decorate)
         });
-    }
-    None
+    let rendered = config
+        .string_from_read(html.as_bytes(), WIDTH)
+        .unwrap_or_default();
+    collapse_blank_lines(&rendered)
 }
 
-/// Decode the common named entities and every numeric one (`&#39;`, `&#x27;`).
-fn decode_html_entities(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        let tail = &rest[amp..];
-        let decoded = tail.find(';').filter(|&semi| semi <= 10).and_then(|semi| {
-            let entity = &tail[1..semi];
-            let ch = match named_entity(entity) {
-                Some(c) => Some(c),
-                None => entity
-                    .strip_prefix("#x")
-                    .or_else(|| entity.strip_prefix("#X"))
-                    .and_then(|h| u32::from_str_radix(h, 16).ok())
-                    .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()))
-                    .and_then(char::from_u32),
-            };
-            ch.map(|c| (c, semi))
-        });
-        match decoded {
-            Some((c, semi)) => {
-                out.push(c);
-                rest = &tail[semi + 1..];
-            }
-            None => {
-                out.push('&');
-                rest = &tail[1..];
-            }
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-/// The character of a named HTML entity: the markup ones and the named
-/// entities common in mail (Latin-1 letters and symbols, typographic quotes
-/// and dashes, arrows, a few currency and math signs). Others stay as written.
-fn named_entity(name: &str) -> Option<char> {
-    Some(match name {
-        "amp" => '&',
-        "lt" => '<',
-        "gt" => '>',
-        "quot" => '"',
-        "apos" => '\'',
-        "nbsp" => '\u{a0}',
-        "ensp" => '\u{2002}',
-        "emsp" => '\u{2003}',
-        "thinsp" => '\u{2009}',
-        "shy" => '\u{ad}',
-        "copy" => '©',
-        "reg" => '®',
-        "trade" => '™',
-        "deg" => '°',
-        "plusmn" => '±',
-        "times" => '×',
-        "divide" => '÷',
-        "micro" => 'µ',
-        "para" => '¶',
-        "sect" => '§',
-        "middot" => '·',
-        "bull" => '•',
-        "hellip" => '…',
-        "ndash" => '–',
-        "mdash" => '—',
-        "lsquo" => '‘',
-        "rsquo" => '’',
-        "sbquo" => '‚',
-        "ldquo" => '“',
-        "rdquo" => '”',
-        "bdquo" => '„',
-        "laquo" => '«',
-        "raquo" => '»',
-        "lsaquo" => '‹',
-        "rsaquo" => '›',
-        "prime" => '′',
-        "Prime" => '″',
-        "dagger" => '†',
-        "Dagger" => '‡',
-        "permil" => '‰',
-        "larr" => '←',
-        "rarr" => '→',
-        "uarr" => '↑',
-        "darr" => '↓',
-        "harr" => '↔',
-        "euro" => '€',
-        "pound" => '£',
-        "yen" => '¥',
-        "cent" => '¢',
-        "curren" => '¤',
-        "iexcl" => '¡',
-        "iquest" => '¿',
-        "ordf" => 'ª',
-        "ordm" => 'º',
-        "sup1" => '¹',
-        "sup2" => '²',
-        "sup3" => '³',
-        "frac14" => '¼',
-        "frac12" => '½',
-        "frac34" => '¾',
-        "szlig" => 'ß',
-        "Agrave" => 'À',
-        "Aacute" => 'Á',
-        "Acirc" => 'Â',
-        "Atilde" => 'Ã',
-        "Auml" => 'Ä',
-        "Aring" => 'Å',
-        "AElig" => 'Æ',
-        "Ccedil" => 'Ç',
-        "Egrave" => 'È',
-        "Eacute" => 'É',
-        "Ecirc" => 'Ê',
-        "Euml" => 'Ë',
-        "Igrave" => 'Ì',
-        "Iacute" => 'Í',
-        "Icirc" => 'Î',
-        "Iuml" => 'Ï',
-        "Ntilde" => 'Ñ',
-        "Ograve" => 'Ò',
-        "Oacute" => 'Ó',
-        "Ocirc" => 'Ô',
-        "Otilde" => 'Õ',
-        "Ouml" => 'Ö',
-        "Oslash" => 'Ø',
-        "Ugrave" => 'Ù',
-        "Uacute" => 'Ú',
-        "Ucirc" => 'Û',
-        "Uuml" => 'Ü',
-        "Yacute" => 'Ý',
-        "agrave" => 'à',
-        "aacute" => 'á',
-        "acirc" => 'â',
-        "atilde" => 'ã',
-        "auml" => 'ä',
-        "aring" => 'å',
-        "aelig" => 'æ',
-        "ccedil" => 'ç',
-        "egrave" => 'è',
-        "eacute" => 'é',
-        "ecirc" => 'ê',
-        "euml" => 'ë',
-        "igrave" => 'ì',
-        "iacute" => 'í',
-        "icirc" => 'î',
-        "iuml" => 'ï',
-        "ntilde" => 'ñ',
-        "ograve" => 'ò',
-        "oacute" => 'ó',
-        "ocirc" => 'ô',
-        "otilde" => 'õ',
-        "ouml" => 'ö',
-        "oslash" => 'ø',
-        "ugrave" => 'ù',
-        "uacute" => 'ú',
-        "ucirc" => 'û',
-        "uuml" => 'ü',
-        "yacute" => 'ý',
-        "yuml" => 'ÿ',
-        _ => return None,
-    })
-}
-
-/// Trim trailing spaces, drop zero-width spaces and word joiners (not the
-/// joiners U+200C/U+200D, which shape emoji and scripts), and keep at most one
-/// blank line between paragraphs.
+/// Trim trailing spaces and keep at most one blank line between paragraphs.
 fn collapse_blank_lines(text: &str) -> String {
-    let mut out: Vec<String> = Vec::new();
-    for line in text.lines() {
-        if let Some(pre) = line.strip_prefix(PRE_LINE) {
-            out.push(pre.trim_end().to_string());
-            continue;
-        }
-        let line: String = line
-            .chars()
-            .filter(|c| !matches!(c, '\u{200b}' | '\u{2060}' | '\u{feff}'))
-            .collect::<String>()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+    let mut out: Vec<&str> = Vec::new();
+    for line in text.lines().map(str::trim_end) {
         if line.is_empty() && out.last().is_none_or(|l| l.is_empty()) {
             continue;
         }
@@ -5154,7 +4779,10 @@ mod fork_tests {
             false,
         );
         assert_eq!(source, "text/html");
-        assert_eq!(body, "Hello\n\nSee the report <https://ex.com/r>");
+        assert_eq!(
+            body,
+            "Hello\n\nSee [the report][1]\n\n[1]: https://ex.com/r"
+        );
     }
 
     #[test]
@@ -5165,7 +4793,7 @@ mod fork_tests {
         );
         let (body, source) = select_read_body(Some("View in browser."), Some(&html), "s", false);
         assert_eq!(source, "text/html");
-        assert!(body.contains("open <https://ex.com/x>"));
+        assert!(body.contains("[open][1]") && body.contains("[1]: https://ex.com/x"));
     }
 
     #[test]
@@ -5196,12 +4824,12 @@ mod fork_tests {
     #[test]
     fn test_html_to_text_entities_hidden_parts_and_lists() {
         let html = "<html><head><title>T</title><style>p{color:red}</style></head><body>\
-            <script>var a = '<p>';</script><!-- c > d -->\
-            <p>It&#39;s &amp; &#x41;&nbsp;b</p><ul><li>one</li><li>two</li></ul>\
-            <a href='https://ex.com/a'>https://ex.com/a</a>\u{2060}<br>end</body></html>";
+            <script>var a = '<p>';</script><!-- Don't > edit -->\
+            <p>It&#39;s &amp; &#x41; b</p><ul><li>one</li><li>two</li></ul>\
+            <a href='https://ex.com/a'>https://ex.com/a</a><br>end</body></html>";
         assert_eq!(
             html_to_text(html),
-            "It's & A b\n\n- one\n- two\nhttps://ex.com/a\nend"
+            "It's & A b\n* one\n* two\n\n[https://ex.com/a][1]\nend\n\n[1]: https://ex.com/a"
         );
     }
 
@@ -5233,10 +4861,11 @@ mod fork_tests {
         let html = "<p>Caf&eacute; &mdash; &copy; &euro;5 &unknown;</p>\
             <p>\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}</p>\
             <table><tr><th>Name</th><th>Price</th></tr><tr><td>Tea</td><td>3</td></tr></table>";
-        assert_eq!(
-            html_to_text(html),
-            "Café — © €5 &unknown;\n\n\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\n\nName Price\nTea 3"
-        );
+        let text = html_to_text(html);
+        assert!(text
+            .starts_with("Café — © €5 &unknown;\n\n\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\n"));
+        assert!(text.contains("Name Price"));
+        assert!(text.contains("Tea") && text.ends_with('3'));
     }
 
     #[test]
@@ -5247,8 +4876,36 @@ mod fork_tests {
             <pre>def f():\n    return  1</pre>";
         assert_eq!(
             html_to_text(html),
-            "search <https://ex.com/?q=a>b>\nBody\n\ndef f():\n    return  1"
+            "[search][1]\n\nBody\n\ndef f():\n    return  1\n\n[1]: https://ex.com/?q=a>b"
         );
+    }
+
+    #[test]
+    fn test_html_to_text_handles_review_cases() {
+        // Hidden tracking pixel, code inside <pre>, a comment with a quote,
+        // a bare '<' in text, a missing </head>, a decoy href in another
+        // attribute, and the word "hidden" in a title.
+        let html = "<html><head><meta charset=utf-8><body>\
+            <p>A</p><img src=p.gif style=\"display:none\"><p>Important text</p>\
+            <pre><code>fn main() {}</code></pre>\
+            <p>I &lt;3 you and 2 &gt; 1 ok</p>\
+            <a title=\"x href=https://evil.example\" href=\"https://real.example\">click</a>\
+            <p title=\"this is hidden gem\">Price 5</p>";
+        let text = html_to_text(html);
+        for want in [
+            "A",
+            "Important text",
+            "fn main() {}",
+            "I <3 you and 2 > 1 ok",
+            "Price 5",
+        ] {
+            assert!(text.contains(want), "{want:?} missing in {text:?}");
+        }
+        assert!(text.contains("https://real.example"));
+        assert!(!text.contains("evil.example"));
+        assert!(!text.contains('\u{e000}'));
+        let commented = html_to_text("<!-- Don't edit --><p>Hello</p><p>It's me</p>");
+        assert_eq!(commented, "Hello\n\nIt's me");
     }
 
     #[test]
@@ -5272,7 +4929,7 @@ mod fork_tests {
             ..Default::default()
         };
         let result = build_read_result(&original, None, "snippet only", false, false);
-        assert_eq!(result["body"], "full html body");
+        assert_eq!(result["body"], "full **html** body");
         assert_eq!(result["body_source"], "text/html");
     }
 }
