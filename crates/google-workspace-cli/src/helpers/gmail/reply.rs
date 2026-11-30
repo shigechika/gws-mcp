@@ -2310,6 +2310,47 @@ mod fork_tests {
     }
 
     #[test]
+    fn test_reply_recipients_reply_all_with_group_syntax_and_cc() {
+        // Own Bcc-style message with a real CC: the CC becomes To.
+        let original = OriginalMessage {
+            from: Mailbox::parse("me@example.com"),
+            to: vec![Mailbox::parse("undisclosed-recipients:;")],
+            cc: Some(vec![Mailbox::parse("b@example.com")]),
+            ..Default::default()
+        };
+        let (to, cc, _) = reply_recipients(
+            &original,
+            true,
+            None,
+            None,
+            Some("me@example.com"),
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(emails(&to), vec!["b@example.com"]);
+        assert!(cc.is_empty());
+
+        // Someone else's message: the group syntax never reaches CC.
+        let original = OriginalMessage {
+            from: Mailbox::parse("a@example.com"),
+            ..original
+        };
+        let (to, cc, _) = reply_recipients(
+            &original,
+            true,
+            None,
+            None,
+            Some("me@example.com"),
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(emails(&to), vec!["a@example.com"]);
+        assert_eq!(emails(&cc), vec!["b@example.com"]);
+    }
+
+    #[test]
     fn test_reply_recipients_single_reply_ignores_original_cc() {
         let original = OriginalMessage {
             from: Mailbox::parse("a@example.com"),

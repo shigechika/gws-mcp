@@ -4576,6 +4576,40 @@ mod fork_tests {
     }
 
     #[test]
+    fn test_pending_alias_is_own_but_never_the_from() {
+        let body = json!({ "sendAs": [
+            { "sendAsEmail": "primary@example.com", "isDefault": true },
+            { "sendAsEmail": "x@example.com", "verificationStatus": "accepted" },
+            { "sendAsEmail": "pending@example.com", "verificationStatus": "pending" }
+        ]});
+        let all = parse_send_as_response(&body);
+        let usable = parse_send_as_response(&usable_send_as(&body));
+        let own: Vec<String> = all.iter().map(|i| i.mailbox.email.clone()).collect();
+        // The user sent the original from the pending alias.
+        let original = OriginalMessage {
+            from: Mailbox::parse("pending@example.com"),
+            to: vec![Mailbox::parse("bob@example.com")],
+            ..Default::default()
+        };
+        // Not chosen as From (only usable identities are candidates).
+        assert!(pick_reply_identity(&original, &usable).is_none());
+        // Still the user's own: a self-reply goes to the original To.
+        let (to, cc, _) = reply::reply_recipients(
+            &original,
+            true,
+            None,
+            None,
+            Some("primary@example.com"),
+            Some("primary@example.com"),
+            &own,
+        )
+        .unwrap();
+        let to: Vec<&str> = to.iter().map(|m| m.email.as_str()).collect();
+        assert_eq!(to, vec!["bob@example.com"]);
+        assert!(cc.is_empty());
+    }
+
+    #[test]
     fn test_usable_send_as_drops_pending_identities() {
         let body = json!({ "sendAs": [
             { "sendAsEmail": "me@example.com", "isDefault": true },
