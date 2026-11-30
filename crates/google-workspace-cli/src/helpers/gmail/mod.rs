@@ -2434,7 +2434,7 @@ mod tests {
 
     #[test]
     fn test_build_read_result_text_with_headers() {
-        let result = build_read_result(&sample_original(), false, true);
+        let result = build_read_result(&sample_original(), Some("plain body"), "s", false, true);
         assert_eq!(result["message_id"], "<msg@example.com>");
         assert_eq!(result["thread_id"], "thread-1");
         assert_eq!(result["subject"], "Re: test");
@@ -2455,7 +2455,7 @@ mod tests {
 
     #[test]
     fn test_build_read_result_html_body() {
-        let result = build_read_result(&sample_original(), true, false);
+        let result = build_read_result(&sample_original(), Some("plain body"), "s", true, false);
         assert_eq!(result["body"], "<p>html body</p>");
     }
 
@@ -2463,13 +2463,13 @@ mod tests {
     fn test_build_read_result_html_falls_back_to_text_when_empty() {
         let mut original = sample_original();
         original.body_html = Some("   ".to_string()); // whitespace-only HTML
-        let result = build_read_result(&original, true, false);
+        let result = build_read_result(&original, Some("plain body"), "s", true, false);
         assert_eq!(result["body"], "plain body");
     }
 
     #[test]
     fn test_build_read_result_omits_headers_when_disabled() {
-        let result = build_read_result(&sample_original(), false, false);
+        let result = build_read_result(&sample_original(), Some("plain body"), "s", false, false);
         // Body and identifiers are always present; headers are omitted.
         assert_eq!(result["body"], "plain body");
         assert_eq!(result["message_id"], "<msg@example.com>");
@@ -2488,7 +2488,7 @@ mod tests {
             body_text: "b".to_string(),
             ..Default::default()
         };
-        let result = build_read_result(&original, false, true);
+        let result = build_read_result(&original, Some("b"), "s", false, true);
         // No thread_id, cc, or date on this message → keys absent, not null.
         assert!(result.get("thread_id").is_none());
         assert!(result.get("cc").is_none());
@@ -4449,8 +4449,9 @@ pub(crate) fn mcp_build_send_metadata(thread_id: Option<&str>, draft: bool) -> O
 
 /// MCP-facing helper mirroring the `+read` CLI command: fetch a Gmail message
 /// and return a compact JSON object with the parsed headers and the decoded
-/// body. Defaults to the `text/plain` body (falling back to the snippet) and
-/// switches to the HTML body when `use_html` is set. Keeps the heavy raw API
+/// body chosen by [`select_read_body`] (text/plain, else the HTML part rendered
+/// to text, else the snippet; `body_source` says which), or the raw HTML when
+/// `use_html` is set. Keeps the heavy raw API
 /// payload (MIME parts, base64 blobs, DKIM/ARC headers) out of the agent's
 /// context window — the motivation behind upstream googleworkspace/cli#438.
 pub(crate) async fn mcp_read_message(
@@ -4462,26 +4463,73 @@ pub(crate) async fn mcp_read_message(
         .await
         .map_err(|e| GwsError::Auth(format!("Gmail auth failed: {e}")))?;
     let client = crate::client::build_client()?;
-    let original = fetch_message_metadata(&client, &token, message_id).await?;
+    let msg = mcp_fetch_message_json(&client, &token, message_id).await?;
+    let original = parse_original_message(&msg)?;
+    // `original.body_text` falls back to the snippet when there is no
+    // text/plain part; read the part itself to tell the two apart.
+    let plain = msg
+        .get("payload")
+        .map(extract_payload_contents)
+        .and_then(|c| c.body_text);
+    let snippet = msg.get("snippet").and_then(|v| v.as_str()).unwrap_or("");
 
-    Ok(build_read_result(&original, use_html, include_headers))
+    Ok(build_read_result(
+        &original,
+        plain.as_deref(),
+        snippet,
+        use_html,
+        include_headers,
+    ))
+}
+
+/// The raw `users.messages.get?format=full` JSON of one message (the same
+/// request as `fetch_message_metadata`, which returns only the parsed form).
+async fn mcp_fetch_message_json(
+    client: &reqwest::Client,
+    token: &str,
+    message_id: &str,
+) -> Result<Value, GwsError> {
+    let url = format!(
+        "https://gmail.googleapis.com/gmail/v1/users/me/messages/{}",
+        crate::validate::encode_path_segment(message_id)
+    );
+    let resp = crate::client::send_with_retry(|| {
+        client
+            .get(&url)
+            .bearer_auth(token)
+            .query(&[("format", "full")])
+    })
+    .await
+    .map_err(|e| GwsError::Other(anyhow::anyhow!("Failed to fetch message: {e}")))?;
+    if !resp.status().is_success() {
+        let status = resp.status().as_u16();
+        let body = resp
+            .text()
+            .await
+            .unwrap_or_else(|_| "(error body unreadable)".to_string());
+        return Err(build_api_error(
+            status,
+            &body,
+            &format!("Failed to fetch message {message_id}"),
+        ));
+    }
+    resp.json()
+        .await
+        .map_err(|e| GwsError::Other(anyhow::anyhow!("Failed to parse message: {e}")))
 }
 
 /// Shape a fetched [`OriginalMessage`] into the compact JSON returned by the
-/// `gmail_read` MCP tool. Selects the plain-text body (falling back to the
-/// snippet) or the HTML body (falling back to plain text when HTML is empty),
-/// and includes the parsed headers only when `include_headers` is set. Kept
-/// pure (no I/O) so the body/header shaping is unit-testable.
-fn build_read_result(original: &OriginalMessage, use_html: bool, include_headers: bool) -> Value {
-    let body = if use_html {
-        original
-            .body_html
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&original.body_text)
-    } else {
-        original.body_text.as_str()
-    };
+/// `gmail_read` MCP tool, with the body chosen by [`select_read_body`] and its
+/// origin in `body_source`. Headers are included only when `include_headers`
+/// is set. Kept pure (no I/O) so the shaping is unit-testable.
+fn build_read_result(
+    original: &OriginalMessage,
+    plain: Option<&str>,
+    snippet: &str,
+    use_html: bool,
+    include_headers: bool,
+) -> Value {
+    let (body, source) = select_read_body(plain, original.body_html.as_deref(), snippet, use_html);
 
     let mut result = serde_json::Map::new();
     result.insert("message_id".to_string(), json!(original.message_id));
@@ -4510,7 +4558,94 @@ fn build_read_result(original: &OriginalMessage, use_html: bool, include_headers
         }
     }
     result.insert("body".to_string(), json!(body));
+    result.insert("body_source".to_string(), json!(source));
     Value::Object(result)
+}
+
+/// The body `gmail_read` returns and where it came from (`text/plain`,
+/// `text/html` or `snippet`).
+///
+/// Plain text is preferred, but not when it is empty or a stub (under 120 characters
+/// and less than a third of the HTML alternative's visible text; some senders put a one-line placeholder in
+/// text/plain and the real message, with its links, in text/html): then the
+/// HTML is converted to text with [`html_to_text`]. With `use_html` the raw
+/// HTML is returned when present. The snippet (about 200 characters, cut) is
+/// only the last resort, and `body_source` says so.
+fn select_read_body(
+    plain: Option<&str>,
+    html: Option<&str>,
+    snippet: &str,
+    use_html: bool,
+) -> (String, &'static str) {
+    let html = html.filter(|h| !h.trim().is_empty());
+    let plain = plain.filter(|p| !p.trim().is_empty());
+    if use_html {
+        if let Some(h) = html {
+            return (h.to_string(), "text/html");
+        }
+    }
+    // A stub is short in itself (a one-line "view in browser" placeholder),
+    // not merely shorter than an HTML part padded with a disclaimer or a
+    // signature: a plain part of a few sentences is always kept, and the HTML
+    // is then not rendered at all.
+    const STUB_MAX_CHARS: usize = 120;
+    if let Some(p) = plain {
+        let plain_chars = p.trim().chars().count();
+        // The stub test compares visible text only: link targets added by
+        // the conversion (often long tracking URLs) do not make it "richer".
+        let is_stub = plain_chars < STUB_MAX_CHARS
+            && html.is_some_and(|h| plain_chars * 3 < html_visible_text(h).chars().count());
+        if !is_stub {
+            return (p.to_string(), "text/plain");
+        }
+    }
+    match html.map(html_to_text).filter(|t| !t.is_empty()) {
+        Some(h) => (h, "text/html"),
+        None => match plain {
+            Some(p) => (p.to_string(), "text/plain"),
+            None => (snippet.to_string(), "snippet"),
+        },
+    }
+}
+
+/// Readable text from an HTML body, rendered by `html2text` (html5ever): the
+/// document's CSS and `style` attributes are applied, so hidden elements
+/// (`display:none`, zero height with `overflow:hidden`, `[hidden]`) are left
+/// out; links become `[text][n]` with the targets listed at the end; tables
+/// are laid out without borders; `<pre>` keeps its whitespace.
+fn html_to_text(html: &str) -> String {
+    render_html(html, true)
+}
+
+/// [`html_to_text`] without decoration or link targets: only the visible text,
+/// used to judge whether a text/plain part is a stub.
+fn html_visible_text(html: &str) -> String {
+    render_html(html, false)
+}
+
+fn render_html(html: &str, decorate: bool) -> String {
+    // Wide enough that paragraphs are not re-wrapped.
+    const WIDTH: usize = 10_000;
+    let config = if decorate {
+        html2text::config::plain()
+    } else {
+        html2text::config::plain_no_decorate()
+    };
+    let config = config
+        .use_doc_css()
+        .no_table_borders()
+        .no_link_wrapping()
+        .allow_width_overflow()
+        .link_footnotes(decorate);
+    // Constant, valid CSS: a parse failure is a bug in this line.
+    let config = config
+        .add_agent_css("[hidden] { display: none; }")
+        .expect("agent CSS for [hidden] parses");
+    config
+        .string_from_read(html.as_bytes(), WIDTH)
+        .unwrap_or_default()
+        .trim_end()
+        .to_string()
 }
 
 #[cfg(test)]
@@ -4619,5 +4754,189 @@ mod fork_tests {
         let ids = parse_send_as_response(&usable_send_as(&body));
         let emails: Vec<&str> = ids.iter().map(|i| i.mailbox.email.as_str()).collect();
         assert_eq!(emails, vec!["me@example.com", "x@example.com"]);
+    }
+
+    // --- gmail_read body selection (upstream googleworkspace/cli#889) ---
+
+    #[test]
+    fn test_select_read_body_html_only_is_converted_not_snippet() {
+        let (body, source) = select_read_body(
+            None,
+            Some("<p>Hello</p><p>See <a href=\"https://ex.com/r\">the report</a></p>"),
+            "Hello See the rep",
+            false,
+        );
+        assert_eq!(source, "text/html");
+        assert_eq!(
+            body,
+            "Hello\n\nSee [the report][1]\n\n[1]: https://ex.com/r"
+        );
+    }
+
+    #[test]
+    fn test_select_read_body_stub_plain_loses_to_rich_html() {
+        let html = format!(
+            "<div>{}</div><a href=\"https://ex.com/x\">open</a>",
+            "word ".repeat(40)
+        );
+        let (body, source) = select_read_body(Some("View in browser."), Some(&html), "s", false);
+        assert_eq!(source, "text/html");
+        assert!(body.contains("[open][1]") && body.contains("[1]: https://ex.com/x"));
+    }
+
+    #[test]
+    fn test_select_read_body_keeps_plain_against_padded_html() {
+        let plain = "Dear Bob, the budget review moved to Thursday 3pm in room 402. \
+            Please bring the Q3 figures and the vendor quotes we discussed. Thanks, Alice";
+        let html = format!(
+            "<p>Dear Bob, the budget review moved to Thursday.</p><p>{}</p>",
+            "CONFIDENTIALITY NOTICE: this message is intended only for the addressee. ".repeat(20)
+        );
+        let (body, source) = select_read_body(Some(plain), Some(&html), "s", false);
+        assert_eq!(source, "text/plain");
+        assert!(body.contains("room 402"));
+    }
+
+    #[test]
+    fn test_html_to_text_keeps_pre_whitespace() {
+        let text = html_to_text("<pre>a  \n\n\n    b</pre>");
+        assert_eq!(text, "a  \n\n\n    b");
+    }
+
+    #[test]
+    fn test_select_read_body_keeps_substantial_plain() {
+        let (body, source) = select_read_body(
+            Some("Dear Bob,\nthe meeting moved to 3pm.\n"),
+            Some("<p>Dear Bob,</p><p>the meeting moved to <b>3pm</b>.</p>"),
+            "s",
+            false,
+        );
+        assert_eq!(source, "text/plain");
+        assert!(body.starts_with("Dear Bob,"));
+    }
+
+    #[test]
+    fn test_select_read_body_falls_back_to_snippet_and_says_so() {
+        assert_eq!(
+            select_read_body(None, Some("  "), "snip", false),
+            ("snip".to_string(), "snippet")
+        );
+        // use_html returns the raw HTML when present.
+        assert_eq!(
+            select_read_body(Some("p"), Some("<b>h</b>"), "s", true),
+            ("<b>h</b>".to_string(), "text/html")
+        );
+    }
+
+    #[test]
+    fn test_html_to_text_entities_hidden_parts_and_lists() {
+        let html = "<html><head><title>T</title><style>p{color:red}</style></head><body>\
+            <script>var a = '<p>';</script><!-- Don't > edit -->\
+            <p>It&#39;s &amp; &#x41; b</p><ul><li>one</li><li>two</li></ul>\
+            <a href='https://ex.com/a'>https://ex.com/a</a><br>end</body></html>";
+        assert_eq!(
+            html_to_text(html),
+            "It's & A b\n* one\n* two\n\n[https://ex.com/a][1]\nend\n\n[1]: https://ex.com/a"
+        );
+    }
+
+    #[test]
+    fn test_select_read_body_empty_plain_uses_real_snippet() {
+        assert_eq!(
+            select_read_body(Some("  \n"), None, "real snippet", false),
+            ("real snippet".to_string(), "snippet")
+        );
+    }
+
+    #[test]
+    fn test_html_to_text_script_with_less_than_keeps_body() {
+        let html = "<script>if (a < b) foo()</script><style>a>b{}</style><p>Message</p>";
+        assert_eq!(html_to_text(html), "Message");
+    }
+
+    #[test]
+    fn test_select_read_body_long_link_does_not_beat_short_plain() {
+        let url = format!("https://track.example.com/{}", "x".repeat(200));
+        let html = format!("<p>Meeting at <a href=\"{url}\">3pm</a></p>");
+        let (body, source) = select_read_body(Some("Meeting at 3pm"), Some(&html), "s", false);
+        assert_eq!(source, "text/plain");
+        assert_eq!(body, "Meeting at 3pm");
+    }
+
+    #[test]
+    fn test_html_to_text_named_entities_joiners_and_table_cells() {
+        let html = "<p>Caf&eacute; &mdash; &copy; &euro;5 &unknown;</p>\
+            <p>\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}</p>\
+            <table><tr><th>Name</th><th>Price</th></tr><tr><td>Tea</td><td>3</td></tr></table>";
+        let text = html_to_text(html);
+        assert!(text
+            .starts_with("Café — © €5 &unknown;\n\n\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\n"));
+        assert!(text.contains("Name Price"));
+        assert!(text.contains("Tea") && text.ends_with('3'));
+    }
+
+    #[test]
+    fn test_html_to_text_quoted_gt_hidden_and_pre() {
+        let html = "<a href=\"https://ex.com/?q=a>b\">search</a>\
+            <div style=\"display: none; max-height:0\">preview <div>padding</div> more</div>\
+            <span hidden>secret</span><p>Body</p>\
+            <pre>def f():\n    return  1</pre>";
+        assert_eq!(
+            html_to_text(html),
+            "[search][1]\n\nBody\n\ndef f():\n    return  1\n\n[1]: https://ex.com/?q=a>b"
+        );
+    }
+
+    #[test]
+    fn test_html_to_text_handles_review_cases() {
+        // Hidden tracking pixel, code inside <pre>, a comment with a quote,
+        // a bare '<' in text, a missing </head>, a decoy href in another
+        // attribute, and the word "hidden" in a title.
+        let html = "<html><head><meta charset=utf-8><body>\
+            <p>A</p><img src=p.gif style=\"display:none\"><p>Important text</p>\
+            <pre><code>fn main() {}</code></pre>\
+            <p>I &lt;3 you and 2 &gt; 1 ok</p>\
+            <a title=\"x href=https://evil.example\" href=\"https://real.example\">click</a>\
+            <p title=\"this is hidden gem\">Price 5</p>";
+        let text = html_to_text(html);
+        for want in [
+            "A",
+            "Important text",
+            "fn main() {}",
+            "I <3 you and 2 > 1 ok",
+            "Price 5",
+        ] {
+            assert!(text.contains(want), "{want:?} missing in {text:?}");
+        }
+        assert!(text.contains("https://real.example"));
+        assert!(!text.contains("evil.example"));
+        assert!(!text.contains('\u{e000}'));
+        let commented = html_to_text("<!-- Don't edit --><p>Hello</p><p>It's me</p>");
+        assert_eq!(commented, "Hello\n\nIt's me");
+    }
+
+    #[test]
+    fn test_select_read_body_hidden_padding_does_not_beat_plain() {
+        let html = format!(
+            "<div style=\"display:none\">{}</div><p>Meeting at 3pm</p>",
+            "&nbsp;preview ".repeat(100)
+        );
+        let (body, source) = select_read_body(Some("Meeting at 3pm"), Some(&html), "s", false);
+        assert_eq!(source, "text/plain");
+        assert_eq!(body, "Meeting at 3pm");
+    }
+
+    #[test]
+    fn test_build_read_result_reports_body_source() {
+        let original = OriginalMessage {
+            message_id: "<m@example.com>".to_string(),
+            from: Mailbox::parse("alice@example.com"),
+            body_text: "snippet only".to_string(),
+            body_html: Some("<p>full <b>html</b> body</p>".to_string()),
+            ..Default::default()
+        };
+        let result = build_read_result(&original, None, "snippet only", false, false);
+        assert_eq!(result["body"], "full **html** body");
+        assert_eq!(result["body_source"], "text/html");
     }
 }
